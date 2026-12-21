@@ -183,7 +183,7 @@ pub fn foreground_title() -> String {
 
 // ---------- log ----------
 
-fn log_path() -> std::path::PathBuf {
+pub fn log_path() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default();
     base.join("ExileCodex").join("overlay.log")
 }

@@ -12,7 +12,7 @@ mod view;
 
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
@@ -21,6 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use view::{Line, Style};
@@ -48,6 +49,19 @@ const ID_QUIT: i32 = 2;
 const TIMER_POLL: usize = 1;
 const TIMER_REHOOK: usize = 2;
 const WM_RARE: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+/// Enviada por uma segunda instância: mostra o aviso de novo.
+const WM_BALLOON: u32 = WM_APP + 3;
+const TRAY_ID: u32 = 1;
+const CMD_REFRESH: usize = 101;
+const CMD_LOG: usize = 102;
+const CMD_QUIT: usize = 103;
+const TIP: &str = "ExileCodex \u{2014} Ctrl+D sobre um item";
+const BALLOON_TITLE: &str = "ExileCodex ativo";
+const BALLOON_TEXT: &str = "Passe o mouse sobre um item no jogo e aperte Ctrl+D. Ctrl+Shift+Q fecha.";
+
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 
 static GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -172,7 +186,8 @@ fn show(hwnd: HWND, lines: Vec<Line>, keep_pos: bool) {
         *ui.lines.borrow_mut() = lines;
         ui.visible.set(true);
         ui.opened.set(Some(Instant::now()));
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let ok = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        sys::log(&format!("popup em ({x},{y}) {w}x{h}, ok={ok}"));
         InvalidateRect(hwnd, null(), 0);
         SetTimer(hwnd, TIMER_POLL, 50, None);
     });
@@ -267,16 +282,20 @@ fn capture(d: &data::Data) -> Option<(String, view::Reply)> {
         if got.is_none() {
             sys::log("clipboard mudou mas sem texto");
         }
-        if let Some(text) = got
-            && let Ok(r) = view::evaluate(&text, d.cache.as_deref(), d.names.as_deref(), now) {
-            return Some((text, r));
+        if let Some(text) = got {
+            match view::evaluate(&text, d.cache.as_deref(), d.names.as_deref(), now) {
+                Ok(r) => return Some((text, r)),
+                Err(e) => sys::log(&format!("item não reconhecido ({keys:x?}): {e:#}")),
+            }
         }
     }
     None
 }
 
 fn on_price(hwnd: HWND) {
-    if !sys::foreground_title().starts_with(GAME_TITLE) {
+    let title = sys::foreground_title();
+    sys::log(&format!("Ctrl+D: janela em foco = {title:?}"));
+    if !title.starts_with(GAME_TITLE) {
         // Não é o jogo: devolve a tecla ao app em foco. O atalho fica solto por um instante
         // (o SendInput é assíncrono; religar já faria o próprio Ctrl+D disparar de novo).
         unsafe { UnregisterHotKey(hwnd, ID_PRICE) };
@@ -336,6 +355,125 @@ fn on_rare_result(hwnd: HWND, generation: u64, lines: Vec<Line>) {
     show(hwnd, all, true);
 }
 
+// ---------- bandeja ----------
+
+fn copy_wide<const N: usize>(dst: &mut [u16; N], s: &str) {
+    for (i, c) in s.encode_utf16().take(N - 1).enumerate() {
+        dst[i] = c;
+    }
+}
+
+/// Ícone 32x32 gerado em memória (losango dourado em disco escuro): sem recurso no exe.
+fn make_icon() -> HICON {
+    const N: i32 = 32;
+    let mut px = vec![0u32; (N * N) as usize];
+    let c = (N as f32 - 1.0) / 2.0;
+    for y in 0..N {
+        for x in 0..N {
+            let (dx, dy) = (x as f32 - c, y as f32 - c);
+            let r = (dx * dx + dy * dy).sqrt();
+            let d = dx.abs() + dy.abs();
+            px[(y * N + x) as usize] = if d < 9.0 {
+                0xFFFFD678 // dourado
+            } else if r < 15.5 {
+                0xFF1C1C26 // fundo
+            } else {
+                0
+            };
+        }
+    }
+    unsafe {
+        let color = CreateBitmap(N, N, 1, 32, px.as_ptr() as _);
+        let mask = CreateBitmap(N, N, 1, 1, null());
+        let ii = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&ii);
+        DeleteObject(color as _);
+        DeleteObject(mask as _);
+        icon
+    }
+}
+
+fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut n: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    n.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    n.hWnd = hwnd;
+    n.uID = TRAY_ID;
+    n
+}
+
+fn tray_add(hwnd: HWND) {
+    let mut icon = TRAY_ICON.load(Ordering::Relaxed);
+    if icon == 0 {
+        icon = make_icon() as isize;
+        TRAY_ICON.store(icon, Ordering::Relaxed);
+    }
+    let mut n = nid(hwnd);
+    n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    n.uCallbackMessage = WM_TRAY;
+    n.hIcon = icon as HICON;
+    copy_wide(&mut n.szTip, TIP);
+    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &n) };
+    sys::log(&format!("bandeja: ícone adicionado, ok={ok}"));
+}
+
+fn balloon(hwnd: HWND, text: &str) {
+    let mut n = nid(hwnd);
+    n.uFlags = NIF_INFO;
+    n.dwInfoFlags = NIIF_INFO;
+    copy_wide(&mut n.szInfoTitle, BALLOON_TITLE);
+    copy_wide(&mut n.szInfo, text);
+    let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) };
+    sys::log(&format!("bandeja: aviso, ok={ok}"));
+}
+
+fn tray_remove(hwnd: HWND) {
+    let n = nid(hwnd);
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &n) };
+    let icon = TRAY_ICON.swap(0, Ordering::Relaxed);
+    if icon != 0 {
+        unsafe { DestroyIcon(icon as HICON) };
+    }
+}
+
+fn tray_menu(hwnd: HWND) {
+    unsafe {
+        let m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, CMD_REFRESH, sys::wide("Atualizar preços agora").as_ptr());
+        AppendMenuW(m, MF_STRING, CMD_LOG, sys::wide("Abrir log").as_ptr());
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        AppendMenuW(m, MF_STRING, CMD_QUIT, sys::wide("Sair").as_ptr());
+        let mut p = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut p);
+        // Sem isto o menu não fecha ao clicar fora.
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, p.y, 0, hwnd, null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(m);
+    }
+}
+
+fn on_command(hwnd: HWND, id: usize) {
+    match id {
+        CMD_REFRESH => {
+            data::refresh_now();
+            balloon(hwnd, "Atualizando preços em segundo plano.");
+        }
+        CMD_LOG => unsafe {
+            let p = sys::wide(&sys::log_path().to_string_lossy());
+            ShellExecuteW(null_mut(), sys::wide("open").as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        },
+        CMD_QUIT => unsafe {
+            DestroyWindow(hwnd);
+        },
+        _ => {}
+    }
+}
+
+/// Sufixo opcional (EXC_OVERLAY_INSTANCE) para rodar uma instância de teste ao lado da real.
+fn instance_suffix() -> String {
+    std::env::var("EXC_OVERLAY_INSTANCE").unwrap_or_default()
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
@@ -364,6 +502,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_rare_result(hwnd, wp as u64, lines);
             0
         }
+        WM_TRAY => {
+            if matches!((lp & 0xFFFF) as u32, WM_LBUTTONUP | WM_RBUTTONUP) {
+                tray_menu(hwnd);
+            }
+            0
+        }
+        WM_COMMAND => {
+            on_command(hwnd, wp & 0xFFFF);
+            0
+        }
+        WM_BALLOON => {
+            balloon(hwnd, BALLOON_TEXT);
+            0
+        }
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            tray_add(hwnd);
+            0
+        }
         WM_PAINT => {
             paint(hwnd);
             0
@@ -371,6 +527,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => 1,
         WM_MOUSEACTIVATE => 3, // MA_NOACTIVATE
         WM_DESTROY => {
+            tray_remove(hwnd);
             unsafe { PostQuitMessage(0) };
             0
         }
@@ -384,9 +541,16 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         // Instância única.
-        let name = sys::wide("Local\\ExileCodexOverlay");
+        let suffix = instance_suffix();
+        let name = sys::wide(&format!("Local\\ExileCodexOverlay{suffix}"));
+        let class = sys::wide(&format!("ExileCodexOverlay{suffix}"));
         let _mutex = CreateMutexW(null(), 0, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Já rodando: pede à primeira instância que mostre o aviso de novo.
+            let first = FindWindowW(class.as_ptr(), null());
+            if !first.is_null() {
+                PostMessageW(first, WM_BALLOON, 0, 0);
+            }
             return;
         }
 
@@ -394,7 +558,6 @@ fn main() {
         data::spawn_refresher();
 
         let hinst = GetModuleHandleW(null());
-        let class = sys::wide("ExileCodexOverlay");
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = hinst;
@@ -423,14 +586,17 @@ fn main() {
         }
         SetLayeredWindowAttributes(hwnd, 0, ALPHA, LWA_ALPHA);
 
-        if RegisterHotKey(hwnd, ID_PRICE, PRICE_MODS, PRICE_VK) == 0 {
+        TASKBAR_CREATED.store(RegisterWindowMessageW(sys::wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+        tray_add(hwnd);
+        let price_ok = RegisterHotKey(hwnd, ID_PRICE, PRICE_MODS, PRICE_VK) != 0;
+        if !price_ok {
             sys::log("RegisterHotKey(Ctrl+D) falhou: já em uso por outro programa?");
-            return;
         }
         if RegisterHotKey(hwnd, ID_QUIT, QUIT_MODS, QUIT_VK) == 0 {
             sys::log("RegisterHotKey(Ctrl+Shift+Q) falhou");
         }
         sys::log("overlay iniciado");
+        balloon(hwnd, if price_ok { BALLOON_TEXT } else { "Ctrl+D está em uso por outro programa. Use o menu da bandeja para sair." });
         // `--demo <arquivo>`: mostra o popup desse item sem depender do jogo (teste visual).
         let args: Vec<String> = std::env::args().collect();
         if let Some(i) = args.iter().position(|a| a == "--demo")

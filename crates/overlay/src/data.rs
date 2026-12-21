@@ -40,13 +40,13 @@ pub fn load_from_disk() {
 }
 
 /// Uma passada: atualiza o que estiver velho ou ausente. Devolve quanto esperar até a próxima.
-fn refresh_once() -> Duration {
+fn refresh_once(force: bool) -> Duration {
     let mut d = current();
     let now = now_secs();
     let mut failed = false;
 
     let cache_age = d.cache.as_ref().map(|c| now.saturating_sub(c.fetched_at));
-    if cache_age.is_none_or(|a| a > STALE_SECS) {
+    if force || cache_age.is_none_or(|a| a > STALE_SECS) {
         match PriceCache::sync(None) {
             Ok((c, rep)) => {
                 if let Err(e) = c.save(&default_cache_path()) {
@@ -96,8 +96,16 @@ fn refresh_once() -> Duration {
 pub fn spawn_refresher() {
     let _ = std::thread::Builder::new().name("refresh".into()).spawn(|| {
         loop {
-            let wait = refresh_once();
+            let wait = refresh_once(false);
             std::thread::sleep(wait);
         }
+    });
+}
+
+/// Atualização manual (menu da bandeja): preços na hora, em thread própria.
+pub fn refresh_now() {
+    let _ = std::thread::Builder::new().name("refresh-now".into()).spawn(|| {
+        log("atualização manual de preços");
+        refresh_once(true);
     });
 }
