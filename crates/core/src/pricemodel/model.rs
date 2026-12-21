@@ -12,6 +12,8 @@ use super::{Prediction, Query};
 const BASE_PENALTY: f32 = 0.08;
 const CORRUPT_PENALTY: f32 = 0.15;
 const ILVL_PENALTY: f32 = 0.04;
+/// Anúncio de outro tipo (compra instantânea x sussurro) que o da consulta: serve, mas conta menos.
+const LISTING_TYPE_PENALTY: f32 = 0.12;
 /// Ids de stats nunca vistos nos dados (não casam com ninguém).
 const UNSEEN: u32 = u32::MAX;
 
@@ -62,6 +64,7 @@ pub struct QInt {
     base: Option<u32>,
     ilvl: u16,
     corrupted: bool,
+    instant: Option<bool>,
     stats: Vec<(u32, f32)>,
 }
 
@@ -193,6 +196,7 @@ impl Inner {
             base: q.base.as_deref().and_then(|b| self.names.get(b)),
             ilvl: q.ilvl.unwrap_or(0),
             corrupted: q.corrupted,
+            instant: q.instant,
             stats,
         })
     }
@@ -236,6 +240,9 @@ impl Inner {
         }
         if q.corrupted != r.corrupted() {
             d += CORRUPT_PENALTY;
+        }
+        if q.instant.is_some_and(|i| i != r.instant()) {
+            d += LISTING_TYPE_PENALTY;
         }
         if q.ilvl > 0 && r.ilvl > 0 {
             d += ILVL_PENALTY * ((q.ilvl as f32 - r.ilvl as f32).abs() / 20.0).min(1.0);
@@ -362,6 +369,7 @@ impl Inner {
                     base: Some(r.base),
                     ilvl: r.ilvl,
                     corrupted: r.corrupted(),
+                    instant: Some(r.instant()),
                     stats: r.stats.iter().map(|x| (x.0, x.1)).collect(),
                 };
                 if let Some(p) = self.predict_core(&q, Some((ix, r.seller)), now) {
@@ -472,5 +480,120 @@ impl Report {
             s.push('\n');
         }
         s
+    }
+}
+
+/// Um stat visto numa classe: quantas vezes, quanto pesa no preço (aprendido) e valor mediano.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClassStat {
+    /// `explicit.stat_N`
+    pub id: String,
+    pub n: usize,
+    /// Peso aprendido (maior = mexe mais no preço).
+    pub weight: f32,
+    pub median: f32,
+}
+
+/// Resumo de uma classe para decidir onde coletar mais dados.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClassOverview {
+    pub class: String,
+    pub records: usize,
+    /// Mediana e p90 do preço anunciado (divine) dos registros utilizáveis e sem isca.
+    pub median_div: f64,
+    pub p90_div: f64,
+    /// Bases mais comuns: (base, registros).
+    pub bases: Vec<(String, usize)>,
+}
+
+impl Inner {
+    /// Cópia só-leitura para validar sem segurar o trava do armazém (sem arquivo, sem modelos).
+    pub fn snapshot(&self) -> Inner {
+        Inner {
+            league: self.league.clone(),
+            path: None,
+            params: self.params.clone(),
+            rates: self.rates.clone(),
+            names: self.names.clone(),
+            recs: self.recs.clone(),
+            ids: std::collections::HashSet::new(),
+            by_class: self.by_class.clone(),
+            base_class: self.base_class.clone(),
+            models: HashMap::new(),
+            file: None,
+        }
+    }
+
+    pub fn class_overview(&self) -> Vec<ClassOverview> {
+        let mut out = Vec::new();
+        for (&c, idxs) in &self.by_class {
+            let mut divs: Vec<f32> = Vec::new();
+            let mut bases: HashMap<u32, usize> = HashMap::new();
+            for &i in idxs {
+                let r = &self.recs[i as usize];
+                *bases.entry(r.base).or_default() += 1;
+                if r.usable() && !r.suspect() {
+                    divs.push(r.div);
+                }
+            }
+            divs.sort_by(|a, b| a.total_cmp(b));
+            let mut bl: Vec<(String, usize)> = bases.into_iter().map(|(b, n)| (self.names.name(b).to_string(), n)).collect();
+            bl.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            bl.truncate(8);
+            out.push(ClassOverview {
+                class: self.names.name(c).to_string(),
+                records: idxs.len(),
+                median_div: percentile(&divs, 0.5) as f64,
+                p90_div: percentile(&divs, 0.9) as f64,
+                bases: bl,
+            });
+        }
+        out.sort_by(|a, b| a.class.cmp(&b.class));
+        out
+    }
+
+    pub fn class_of_base(&self, base: &str) -> Option<String> {
+        let b = self.names.get(base)?;
+        self.base_class.get(&b).map(|&c| self.names.name(c).to_string())
+    }
+
+    /// Stats da classe com pelo menos `min_n` ocorrências, do mais pesado para o mais leve.
+    pub fn class_stats(&mut self, class: &str, min_n: usize) -> Vec<ClassStat> {
+        let Some(c) = self.names.get(class) else { return Vec::new() };
+        self.ensure_model(c);
+        let Some(idxs) = self.by_class.get(&c) else { return Vec::new() };
+        let mut per: HashMap<u32, Vec<f32>> = HashMap::new();
+        for &i in idxs {
+            let r = &self.recs[i as usize];
+            if !r.usable() || r.suspect() {
+                continue;
+            }
+            for &(s, v, _) in r.stats.iter() {
+                per.entry(s).or_default().push(v);
+            }
+        }
+        let m = self.models.get(&c);
+        let mut out: Vec<ClassStat> = per
+            .into_iter()
+            .filter(|(_, v)| v.len() >= min_n)
+            .map(|(s, mut v)| {
+                let n = v.len();
+                ClassStat {
+                    id: self.names.name(s).to_string(),
+                    n,
+                    weight: m.map_or(DEFAULT_INFO.w, |m| m.info(s).w),
+                    median: median_f(&mut v),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.weight.total_cmp(&a.weight).then(b.n.cmp(&a.n)).then(a.id.cmp(&b.id)));
+        out
+    }
+}
+
+impl Inner {
+    /// Todas as bases vistas e a classe de cada uma.
+    pub fn bases(&self) -> Vec<(String, String)> {
+        self.base_class.iter().map(|(&b, &c)| (self.names.name(b).to_string(), self.names.name(c).to_string())).collect()
     }
 }

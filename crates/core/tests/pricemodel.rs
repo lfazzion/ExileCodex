@@ -116,6 +116,7 @@ fn q(stats: &[(&str, f64)]) -> Query {
         base: Some("Pearl Ring".into()),
         ilvl: Some(80),
         corrupted: false,
+        instant: None,
         stats: stats.iter().map(|(s, v)| (s.to_string(), *v)).collect(),
     }
 }
@@ -184,6 +185,7 @@ fn real_fetch_sample_is_parsed() {
         base: Some("Pearl Ring".into()),
         ilvl: Some(80),
         corrupted: false,
+        instant: None,
         stats: vec![(LIFE.into(), 83.0), (FIRE.into(), 25.0)],
     });
     if let Some(p) = p {
@@ -347,4 +349,37 @@ fn noise_prices_do_not_look_trustworthy() {
     assert!(c.within_2x < 0.7, "<2x = {}", c.within_2x);
     // Nenhuma meta de 80% deve ser alcançável por alguma faixa com amostra razoável.
     assert!(rep.min_confidence("accessory.ring", 0.8, 30).is_none());
+}
+
+#[test]
+fn listing_type_is_parsed_and_like_for_like_wins() {
+    use exc_core::pricemodel::{Params, parse_listing};
+    let mk = |id: u64, price: f64, fee: Option<u64>, status: Option<&str>| {
+        let mods = [(LIFE.to_string(), "+80 to maximum Life".to_string()), (FIRE.to_string(), "+25% to Fire Resistance".to_string())];
+        let mut v = listing(id, "Pearl Ring", 80, &mods, price, id, json!({}));
+        if let Some(f) = fee {
+            v["listing"]["fee"] = json!(f);
+        }
+        if let Some(s) = status {
+            v["listing"]["account"]["online"] = json!({"league": "L", "status": s});
+        }
+        v
+    };
+    let a = parse_listing(&mk(1, 10.0, Some(250), None), Some("accessory.ring")).unwrap();
+    assert!(a.instant && a.fee == 250 && !a.afk);
+    let b = parse_listing(&mk(2, 10.0, None, Some("afk")), Some("accessory.ring")).unwrap();
+    assert!(!b.instant && b.afk);
+
+    // Mesmos mods: instantâneas custam 10 ex, sussurros 30 ex. A consulta decide qual vale mais.
+    let s = PriceStore::in_memory("Test", rates(), Params::default());
+    for i in 0..12u64 {
+        s.ingest_listing(Some("accessory.ring"), &mk(100 + i, 10.0 + i as f64 * 0.1, Some(100), None));
+        s.ingest_listing(Some("accessory.ring"), &mk(200 + i, 30.0 + i as f64 * 0.1, None, Some("online")));
+    }
+    let mut query = q(&[(LIFE, 80.0), (FIRE, 25.0)]);
+    query.instant = Some(true);
+    let ib = s.predict_query(&query).unwrap().divine;
+    query.instant = Some(false);
+    let ws = s.predict_query(&query).unwrap().divine;
+    assert!(ws > ib * 1.5, "sussurro {ws} deveria ficar bem acima da instantânea {ib}");
 }

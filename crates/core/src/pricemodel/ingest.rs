@@ -20,6 +20,11 @@ pub struct Parsed {
     pub currency: String,
     /// Hash do nome da conta (0 = desconhecido). Só o hash é guardado.
     pub seller: u32,
+    /// Compra instantânea (`listing.fee` presente) ou sussurro.
+    pub instant: bool,
+    /// Taxa em ouro da compra instantânea.
+    pub fee: u32,
+    pub afk: bool,
 }
 
 pub fn fnv64(s: &str) -> u64 {
@@ -222,6 +227,8 @@ pub fn parse_listing(raw: &Value, class_hint: Option<&str>) -> Option<Parsed> {
         .and_then(Value::as_str)
         .map(fnv32)
         .unwrap_or(0);
+    let fee = listing.get("fee").and_then(Value::as_u64);
+    let afk = listing.pointer("/account/online/status").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("afk"));
     Some(Parsed {
         id: fnv64(id),
         class: normalize_class(class_hint),
@@ -232,6 +239,9 @@ pub fn parse_listing(raw: &Value, class_hint: Option<&str>) -> Option<Parsed> {
         amount,
         currency,
         seller,
+        instant: fee.is_some(),
+        fee: fee.unwrap_or(0).min(u32::MAX as u64) as u32,
+        afk,
     })
 }
 

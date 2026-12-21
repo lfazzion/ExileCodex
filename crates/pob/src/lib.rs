@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use mlua::{Lua, LuaSerdeExt, StdLib};
 
+pub mod bench;
 pub mod codec;
 pub mod daemon;
 pub mod install;
+pub mod optimize;
 pub mod service;
 
 const BOOT: &str = include_str!("../lua/boot.lua");
@@ -339,5 +341,16 @@ pub struct Snap {
 impl Snap {
     pub fn take(pob: &Pob) -> Result<Snap> {
         Ok(Snap { info: pob.info()?, display: pob.display_stats()?, raw: pob.stats()? })
+    }
+}
+
+impl Pob {
+    /// Benchmark: descarta a Configuration da build, aplica cada perfil e lê as estatísticas.
+    /// Deixa a build no estado do último perfil: quem chama deve descartá-la (recarregar) depois.
+    pub fn bench(&self, profiles: &[bench::ProfileDef]) -> Result<bench::RawBench> {
+        let defs: Vec<serde_json::Value> = profiles.iter().map(bench::ProfileDef::to_lua_json).collect();
+        let arg = self.lua.to_value(&defs).l()?;
+        let v: mlua::Value = self.call("bench", arg)?;
+        self.lua.from_value(v).l()
     }
 }

@@ -45,6 +45,10 @@ pub struct Config {
     pub history_key: Option<Key>,
     pub price_mouse: Option<Mouse>,
     pub history_mouse: Option<Mouse>,
+    /// Coleta de dados de preço em segundo plano (desligada por padrão; também pela bandeja).
+    pub seed: bool,
+    /// Caminho do `Client.txt` do jogo (ou da pasta `logs`); vazio = procura nas instalações usuais.
+    pub client_log: Option<String>,
 }
 
 impl Default for Config {
@@ -54,6 +58,8 @@ impl Default for Config {
             history_key: parse_key("F3"),
             price_mouse: parse_mouse("alt+middle"),
             history_mouse: parse_mouse("shift+middle"),
+            seed: false,
+            client_log: None,
         }
     }
 }
@@ -72,6 +78,15 @@ history_key = \"F3\"  # mostra/esconde a lista do histórico de preços (não co
 # O clique é engolido, o jogo não vê o clique do meio.
 price_mouse = \"alt+middle\"
 history_mouse = \"shift+middle\"
+
+# Coleta de dados de preço em segundo plano (liga/desliga também pela bandeja). Faz poucas buscas no
+# trade (no máximo 2 por minuto e 150 a cada 6 h, e para quando o servidor se aproxima do limite)
+# para treinar o modelo local de preço. Pausa por 2 minutos depois de cada consulta sua.
+seed = false
+
+# Tempo de mapas: o overlay lê (somente leitura) o Client.txt do jogo. Fora da instalação padrão da
+# Steam, informe o caminho do Client.txt ou da pasta logs (barras normais funcionam).
+# client_log = \"C:/Program Files (x86)/Steam/steamapps/common/Path of Exile 2/logs/Client.txt\"
 ";
 
 pub fn config_path() -> PathBuf {
@@ -92,6 +107,44 @@ pub fn load() -> Config {
             Config::default()
         }
     }
+}
+
+/// Texto do arquivo com `seed = on` dentro de `[overlay]`: troca a linha existente ou a insere logo
+/// depois do cabeçalho (cria a seção se faltar). O resto do arquivo fica como está.
+pub fn with_seed(text: &str, on: bool) -> String {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let new_line = format!("seed = {on}");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let header = lines.iter().position(|l| l.trim().trim_start_matches('\u{feff}').split('#').next().unwrap_or("").trim().eq_ignore_ascii_case("[overlay]"));
+    match header {
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[overlay]".into());
+            lines.push(new_line);
+        }
+        Some(h) => {
+            let end = lines.iter().skip(h + 1).position(|l| l.trim_start().starts_with('[')).map_or(lines.len(), |p| h + 1 + p);
+            match (h + 1..end).find(|&i| lines[i].split_once('=').is_some_and(|(k, _)| k.trim() == "seed") && !lines[i].trim_start().starts_with('#')) {
+                Some(i) => lines[i] = new_line,
+                None => lines.insert(h + 1, new_line),
+            }
+        }
+    }
+    let mut out = lines.join(nl);
+    out.push_str(nl);
+    out
+}
+
+/// Grava `seed` no config.toml (cria o arquivo com os padrões se não existir).
+pub fn save_seed(on: bool) -> std::io::Result<()> {
+    let p = config_path();
+    let cur = std::fs::read_to_string(&p).unwrap_or_else(|_| DEFAULT_FILE.to_string());
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&p, with_seed(&cur, on))
 }
 
 /// Valor entre aspas (aceita comentário depois) ou sem aspas até o `#`.
@@ -127,6 +180,8 @@ pub fn parse_config(text: &str) -> Config {
             "history_key" => c.history_key = key_or(&v, c.history_key.take()),
             "price_mouse" => c.price_mouse = mouse_or(&v, c.price_mouse.take()),
             "history_mouse" => c.history_mouse = mouse_or(&v, c.history_mouse.take()),
+            "client_log" => c.client_log = Some(v.clone()).filter(|x| !x.is_empty()),
+            "seed" => c.seed = matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "sim" | "on"),
             _ => {}
         }
     }
@@ -267,6 +322,24 @@ mod tests {
         assert_eq!(c.history_key.unwrap().label, "F3"); // inválido: mantém o padrão
         assert_eq!(c.price_mouse, None);
         assert_eq!(c.history_mouse, Some(Mouse { mods: M_CTRL | M_ALT }));
+    }
+
+    #[test]
+    fn seed_default_parse_and_rewrite() {
+        assert!(!Config::default().seed);
+        assert!(parse_config("[overlay]\nseed = true # coleta\n").seed);
+        assert!(!parse_config("[overlay]\nseed = \"false\"\n").seed);
+        assert!(!parse_config("[outra]\nseed = true\n").seed);
+        // Reescrita: troca a linha, preserva o resto e o fim de linha.
+        let t = "poesessid = \"abc\"\r\n[overlay]\r\nprice_key = \"F2\"\r\nseed = false\r\n[outra]\r\nseed = x\r\n";
+        let o = with_seed(t, true);
+        assert_eq!(o, "poesessid = \"abc\"\r\n[overlay]\r\nprice_key = \"F2\"\r\nseed = true\r\n[outra]\r\nseed = x\r\n");
+        assert!(parse_config(&o).seed);
+        // Sem a linha: insere sob o cabeçalho; sem a seção: cria.
+        assert_eq!(with_seed("[overlay]\nprice_key = \"F2\"\n", true), "[overlay]\nseed = true\nprice_key = \"F2\"\n");
+        assert_eq!(with_seed("poesessid = \"a\"\n", true), "poesessid = \"a\"\n\n[overlay]\nseed = true\n");
+        assert!(!parse_config(&with_seed(DEFAULT_FILE, false)).seed);
+        assert!(parse_config(&with_seed(DEFAULT_FILE, true)).seed);
     }
 
     #[test]

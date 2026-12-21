@@ -6,6 +6,7 @@ pub mod advisor;
 pub mod economy;
 pub mod filter;
 pub mod item;
+pub mod maplog;
 pub mod names;
 pub mod pob_item;
 pub mod pricemodel;

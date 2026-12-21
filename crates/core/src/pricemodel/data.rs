@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 pub const FLAG_CORRUPTED: u8 = 1;
 /// Preço de 1 unidade de moeda que não é divine: típico de price-fixer / isca.
 pub const FLAG_SUSPECT: u8 = 2;
+/// Compra instantânea (aba de mercador, `listing.fee` presente); sem isto, é negociação por sussurro.
+pub const FLAG_IB: u8 = 4;
+/// Vendedor ausente (afk).
+pub const FLAG_AFK: u8 = 8;
 
 /// Registro em memória (≈ 80 bytes + mods).
 #[derive(Debug, Clone)]
@@ -31,6 +35,8 @@ pub struct Rec {
     /// Preço em divine; 0 = moeda sem taxa conhecida (fora do modelo).
     pub div: f32,
     pub seller: u32,
+    /// Taxa em ouro da compra instantânea (0 = sem).
+    pub fee: u32,
 }
 
 impl Rec {
@@ -40,12 +46,18 @@ impl Rec {
     pub fn suspect(&self) -> bool {
         self.flags & FLAG_SUSPECT != 0
     }
+    pub fn instant(&self) -> bool {
+        self.flags & FLAG_IB != 0
+    }
+    pub fn afk(&self) -> bool {
+        self.flags & FLAG_AFK != 0
+    }
     pub fn usable(&self) -> bool {
         self.div > 0.0
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Interner {
     v: Vec<Box<str>>,
     m: HashMap<Box<str>, u32>,
@@ -104,6 +116,12 @@ pub struct Line<'a> {
     /// hash do vendedor
     #[serde(default, skip_serializing_if = "is_zero32")]
     pub h: u32,
+    /// modo do anúncio: 1 = compra instantânea, 2 = vendedor afk
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub m: u8,
+    /// taxa em ouro
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub e: u32,
 }
 
 fn is_zero(x: &u8) -> bool {
@@ -169,5 +187,21 @@ pub fn default_path(league: &str) -> PathBuf {
     match std::env::var_os("LOCALAPPDATA") {
         Some(p) => PathBuf::from(p).join("ExileCodex").join("cache").join(name),
         None => PathBuf::from("cache").join(name),
+    }
+}
+
+/// `%LOCALAPPDATA%\ExileCodex\cache` (fallback: `./cache`).
+pub fn cache_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(p) => PathBuf::from(p).join("ExileCodex").join("cache"),
+        None => PathBuf::from("cache"),
+    }
+}
+
+/// `%LOCALAPPDATA%\ExileCodex` (fallback: `.`).
+pub fn app_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(p) => PathBuf::from(p).join("ExileCodex"),
+        None => PathBuf::from("."),
     }
 }

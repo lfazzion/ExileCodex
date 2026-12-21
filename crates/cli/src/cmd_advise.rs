@@ -109,6 +109,9 @@ pub fn run(a: Args, json: bool) -> Result<()> {
                 .or_else(|| Some(cache.league.clone()).filter(|l| !l.is_empty()))
                 .unwrap_or_else(|| DEFAULT_LEAGUE.into());
             let mut live = LiveTrade::new(&league, advisor::rates_from_cache(&cache));
+            if !a.no_trade {
+                live.store = crate::cmd_model::open_store(&league, advisor::rates_from_cache(&cache));
+            }
             let t: Option<&mut dyn TradeSource> = if a.no_trade { None } else { Some(&mut live) };
             let rep = advisor::evaluate(&text, &cache, names, plan.as_ref(), t, &SellOpts { min_sell_ex, max_trade });
             if json {
@@ -125,6 +128,9 @@ pub fn run(a: Args, json: bool) -> Result<()> {
                 .or_else(|| Some(cache.league.clone()).filter(|l| !l.is_empty()))
                 .unwrap_or_else(|| DEFAULT_LEAGUE.into());
             let mut live = LiveTrade::new(&league, advisor::rates_from_cache(&cache));
+            if !a.no_trade {
+                live.store = crate::cmd_model::open_store(&league, advisor::rates_from_cache(&cache));
+            }
             let t: Option<&mut dyn TradeSource> = if a.no_trade { None } else { Some(&mut live) };
             let rep = advisor::shop(&plan, &cache, names, t, have_ex);
             if json {

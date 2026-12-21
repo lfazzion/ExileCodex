@@ -319,3 +319,548 @@ end
 function exc.stash_drop(key)
 	exc.stash[key] = nil
 end
+
+-- ---------------------------------------------------------------------------------------------
+-- Benchmark determinístico: mesma configuração para toda build (ver crates/pob/src/bench.rs).
+--
+-- A aba Configuration da build é DESCARTADA: o conjunto de configuração ativo é recriado com os
+-- padrões do PoB (CreateConfigSet) e só então se aplica o perfil. Assim "inimigo chocado",
+-- "sempre com vida cheia", cargas, buffs e modificadores personalizados definidos pelo jogador
+-- não entram no número. O que sobra de config é padrão do PoB (cargas/frenzy/power/endurance
+-- desligadas, penalidade de resistência de Endgame -60%) mais o que o perfil abaixo fixa.
+-- Itens, árvore e gemas da build ficam como estão (são a build).
+
+-- Estatísticas lidas de mainOutput (nomes internos do PoB). Ausente = não existe nesta build.
+local BENCH_KEYS = {
+	"CombinedDPS", "TotalDPS", "TotalDot", "TotalDotDPS", "FullDPS", "FullDotDPS", "AverageDamage", "Speed", "HitSpeed",
+	"CritChance", "HitChance", "IgniteDPS", "BleedDPS", "PoisonDPS", "ImpaleDPS", "DecayDPS",
+	"Life", "LifeUnreserved", "EnergyShield", "Mana", "ManaUnreserved", "Spirit", "SpiritUnreserved", "Ward",
+	"TotalEHP", "PhysicalMaximumHitTaken", "FireMaximumHitTaken", "ColdMaximumHitTaken", "LightningMaximumHitTaken",
+	"ChaosMaximumHitTaken", "SecondMinimalMaximumHitTaken", "TotalNumberOfHits",
+	"FireResist", "ColdResist", "LightningResist", "ChaosResist",
+	"FireResistOverCap", "ColdResistOverCap", "LightningResistOverCap", "ChaosResistOverCap",
+	"MissingFireResist", "MissingColdResist", "MissingLightningResist", "MissingChaosResist",
+	"PhysicalDamageReductionMax", "Armour", "Evasion", "EvadeChance", "MeleeEvadeChance", "BlockChance", "SpellBlockChance",
+	"BlockChanceMax", "EffectiveMovementSpeedMod", "MovementSpeedMod",
+	"PowerChargesMax", "FrenzyChargesMax", "EnduranceChargesMax",
+}
+
+local function norm_empty(v)
+	if v == nil or v == false or v == 0 or v == "" then return nil end
+	return v
+end
+
+-- Recria o conjunto de configuração ativo com os padrões do PoB e devolve o antigo.
+local function reset_config()
+	local ct = build.configTab
+	local id = ct.activeConfigSetId
+	local old = ct.configSets[id]
+	ct:CreateConfigSet(id, old.title)
+	return old, ct.configSets[id]
+end
+
+-- O que o jogador mudou na configuração (antes do descarte), em linhas "chave=valor" ordenadas.
+local function config_overrides(old, fresh)
+	local seen, out = {}, {}
+	local function add(k)
+		if seen[k] then return end
+		seen[k] = true
+		local ov, dv = norm_empty(old.input[k]), norm_empty(fresh.input[k])
+		if ov ~= dv and k ~= "customMods" then
+			out[#out + 1] = k .. "=" .. tostring(old.input[k])
+		end
+	end
+	for k in pairs(old.input) do add(k) end
+	for k in pairs(fresh.input) do add(k) end
+	table.sort(out)
+	local mods = 0
+	for _, b in ipairs(old.customModsList or {}) do
+		if b.enabled ~= false and b.text and b.text:match("%S") then
+			for line in b.text:gmatch("[^\n]+") do
+				if line:match("%S") then mods = mods + 1 end
+			end
+		end
+	end
+	if mods > 0 then out[#out + 1] = "modificadores_personalizados=" .. mods .. " linha(s)" end
+	return out
+end
+
+-- Itens de mod que o PoB não entende (equipados) e nós da árvore alocados com texto não suportado.
+local function unsupported_report()
+	local items, nodes, names = 0, 0, {}
+	local it = build.itemsTab
+	for slotName, slot in pairs(it.slots) do
+		if type(slotName) == "string" and not slotName:find("Swap") and slot.selItemId and slot.selItemId > 0 then
+			local item = it.items[slot.selItemId]
+			if item then
+				for _, listName in ipairs { "implicitModLines", "explicitModLines", "enchantModLines", "runeModLines", "buffModLines" } do
+					for _, ml in ipairs(item[listName] or {}) do
+						if ml.extra and (not item.CheckModLineVariant or item:CheckModLineVariant(ml)) then
+							items = items + 1
+							if #names < 6 then names[#names + 1] = (ml.line or "?") end
+						end
+					end
+				end
+			end
+		end
+	end
+	for id, node in pairs(build.spec.allocNodes) do
+		if node.type ~= "ClassStart" and (node.unknown or node.extra) then
+			nodes = nodes + 1
+			if #names < 6 then names[#names + 1] = (node.dn or node.name or tostring(id)) end
+		end
+	end
+	table.sort(names)
+	return items, nodes, names
+end
+
+-- Flags da habilidade principal: na 1.0 ficam no conjunto de stats ativo (activeEffect.statSet).
+local function skill_flags(ms)
+	if not ms then return {} end
+	return ms.skillFlags or (ms.activeEffect and ms.activeEffect.statSet and ms.activeEffect.statSet.skillFlags) or {}
+end
+
+-- Avisos sobre o que o PoB não simula por inteiro (dependem só da build, não do perfil).
+local function skill_warnings()
+	local w = {}
+	local env = build.calcsTab.mainEnv
+	local ms = env.player.mainSkill
+	local flags = skill_flags(ms)
+	if not ms or not ms.activeEffect then
+		w[#w + 1] = "sem habilidade principal ativa"
+		return w
+	end
+	if ms.minion or flags.minion then w[#w + 1] = "minions: tempo ativo, IA e posicionamento não simulados (PoB assume 100%)" end
+	if flags.totem then w[#w + 1] = "totem: dano depende de limite de totens e tempo de colocação" end
+	if flags.trap or flags.mine then w[#w + 1] = "armadilha/mina: dano depende de colocação e detonação" end
+	if flags.brand then w[#w + 1] = "marca: depende de anexar e ativar" end
+	if ms.triggeredBy or (ms.skillData and ms.skillData.triggered) then
+		w[#w + 1] = "habilidade disparada (trigger): taxa depende da fonte"
+	end
+	local nfull = 0
+	for _, g in ipairs(build.skillsTab.socketGroupList) do
+		if g.enabled and g.includeInFullDPS then nfull = nfull + 1 end
+	end
+	if nfull > 1 then w[#w + 1] = "Full DPS soma " .. nfull .. " grupos de habilidade (rotação assumida pelo jogador)" end
+	local unk = 0
+	for _, g in ipairs(build.skillsTab.socketGroupList) do
+		for _, gem in ipairs(g.gemList or {}) do
+			if g.enabled and gem.enabled and (gem.errMsg or not gem.gemData) then unk = unk + 1 end
+		end
+	end
+	if unk > 0 then w[#w + 1] = unk .. " gema(s) desconhecida(s) pelo PoB" end
+	return w
+end
+
+-- Entradas do índice de clear (fórmula em bench.rs). Chaves "Clear_*": geometria da habilidade principal
+-- (área, projéteis, perfuração, encadeamento), proliferação, habilidade de movimento e vida dos monstros
+-- no nível do inimigo do perfil (tabela do próprio PoB: Data/Misc.lua monsterLifeTable x mapLevelLifeMult).
+local function num_or_nil(v)
+	if type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge then return v end
+end
+
+local function clear_collect(env, out, st)
+	local ms = env.player.mainSkill
+	local flags = skill_flags(ms)
+	for _, k in ipairs { "AreaOfEffectRadius", "ProjectileCount", "PierceCount", "ChainMax", "ForkCountMax", "SplitCount" } do
+		st["Clear_" .. k] = num_or_nil(out[k])
+	end
+	-- Área: o PoB só calcula o raio do conjunto de stats ativo (ex. Fireball ativo = projétil, a explosão
+	-- fica no conjunto 2). Sem raio na saída, usa o maior raio base entre os conjuntos da gema, escalado pelo
+	-- modificador de área da build (raio x sqrt(área)); sem raio nenhum nos dados, Clear_radius_default = 1.
+	local ae = ms and ms.activeEffect
+	local area = flags.area and true or false
+	local baseRadius = 0
+	for _, ss in ipairs(ae and ae.grantedEffect and ae.grantedEffect.statSets or {}) do
+		if ss.baseFlags and ss.baseFlags.area then area = true end
+		for _, cs in ipairs(ss.constantStats or {}) do
+			if cs[1] == "active_skill_base_area_of_effect_radius" and (tonumber(cs[2]) or 0) > baseRadius then baseRadius = tonumber(cs[2]) end
+		end
+	end
+	if area and not st.Clear_AreaOfEffectRadius and ms then
+		if baseRadius > 0 then
+			local inc, more = calcLib.mods(ms.skillModList, ms.skillCfg, "AreaOfEffect", "AreaOfEffectPrimary")
+			local mod = math.max((1 + inc / 100) * more, 0)
+			st.Clear_AreaOfEffectRadius = baseRadius * math.sqrt(mod)
+		else
+			st.Clear_radius_default = 1
+		end
+	end
+	st.Clear_area = area and 1 or 0
+	st.Clear_projectile = flags.projectile and 1 or 0
+	st.Clear_melee = flags.melee and 1 or 0
+	st.Clear_spell = flags.spell and 1 or 0
+	st.Clear_minion = (flags.minion or (ms and ms.minion)) and 1 or 0
+	-- Explosão ao matar (ExplodeMod): soma das chances, limitada a 100.
+	local explode = 0
+	for _, m in ipairs(env.player.modDB:List(nil, "ExplodeMod") or {}) do
+		explode = explode + (tonumber(m.value) or tonumber(m.chance) or 0)
+	end
+	st.Clear_explode = math.min(explode, 100)
+	-- Habilidade de movimento (Travel/Blink) em algum grupo ligado.
+	local mover = 0
+	for _, g in ipairs(build.skillsTab.socketGroupList) do
+		if g.enabled then
+			for _, s in ipairs(g.displaySkillList or {}) do
+				local t = s.skillTypes or {}
+				if t[SkillType.Travel] or t[SkillType.Blink] then mover = 1 end
+			end
+		end
+	end
+	st.Clear_movement_skill = mover
+	local lvl = env.enemyLevel or 1
+	st.Clear_enemy_level = lvl
+	st.Clear_monster_life = (data.monsterLifeTable[lvl] or 0) * (data.mapLevelLifeMult[lvl] or 1)
+end
+
+local function bench_collect()
+	local env = build.calcsTab.mainEnv
+	local out = build.calcsTab.mainOutput
+	local st = {}
+	for _, k in ipairs(BENCH_KEYS) do
+		local v = out[k]
+		if type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge then st[k] = v end
+	end
+	-- Habilidade de minion: o dano está no minion, não no jogador.
+	local mo = env.minion and env.minion.output
+	if mo then
+		for _, k in ipairs { "CombinedDPS", "TotalDPS", "TotalDot", "Life", "EnergyShield", "Speed", "AverageDamage" } do
+			local v = mo[k]
+			if type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge then st["Minion_" .. k] = v end
+		end
+	end
+	clear_collect(env, out, st)
+	return st
+end
+
+-- profiles: lista de { name, input } (definida em bench.rs; `input` = variáveis de ConfigOptions.lua).
+-- Devolve { info, overrides, unsupported_items, unsupported_nodes, unsupported_names, warnings,
+-- profiles = { [nome] = stats } }. A build fica no estado do último perfil (descartar depois).
+function exc.bench(profiles)
+	local out = { profiles = {} }
+	local old, fresh = reset_config()
+	out.overrides = config_overrides(old, fresh)
+	for i, p in ipairs(profiles) do
+		if i > 1 then reset_config() end
+		local ct = build.configTab
+		local cs = ct.configSets[ct.activeConfigSetId]
+		for k, v in pairs(p.input) do cs.input[k] = v end
+		ct:SetActiveConfigSet(ct.activeConfigSetId, false, true)
+		recalc()
+		if i == 1 then
+			out.info = exc.info()
+			local ui, un, names = unsupported_report()
+			out.unsupported_items, out.unsupported_nodes, out.unsupported_names = ui, un, names
+			out.warnings = skill_warnings()
+		end
+		out.profiles[p.name] = bench_collect()
+	end
+	return out
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Otimizador (protótipo; laço e critérios em crates/pob/src/optimize.rs). Aqui só primitivas:
+-- aplicar perfil, equipar o equipamento-modelo, listar e medir suportes e nós da árvore.
+-- As medições usam a calculadora rápida do PoB (calcs.getMiscCalculator, a mesma do "node power"
+-- e da ordenação de gemas por DPS): um cálculo por candidato, sem refazer a build inteira.
+
+-- Aplica um perfil de inimigo (mesmo formato do bench) sobre a configuração padrão do PoB.
+function exc.apply_profile(p)
+	reset_config()
+	local ct = build.configTab
+	local cs = ct.configSets[ct.activeConfigSetId]
+	for k, v in pairs(p.input or {}) do cs.input[k] = v end
+	ct:SetActiveConfigSet(ct.activeConfigSetId, false, true)
+	recalc()
+end
+
+local function main_group()
+	return build.skillsTab.socketGroupList[build.mainSocketGroup]
+end
+
+local function main_active()
+	local g = main_group()
+	return g and g.displaySkillList and g.displaySkillList[g.mainActiveSkill or 1]
+end
+
+-- Números que o otimizador lê de uma saída de cálculo.
+local function opt_stats(o)
+	local function g(k) return num_or_nil(o[k]) or 0 end
+	local mh
+	for _, k in ipairs { "PhysicalMaximumHitTaken", "FireMaximumHitTaken", "ColdMaximumHitTaken", "LightningMaximumHitTaken", "ChaosMaximumHitTaken" } do
+		local v = num_or_nil(o[k])
+		if v and v > 0 and (not mh or v < mh) then mh = v end
+	end
+	local dps = math.max(g("CombinedDPS"), g("TotalDPS"))
+	if dps <= 0 and o.Minion then dps = math.max(num_or_nil(o.Minion.CombinedDPS) or 0, num_or_nil(o.Minion.TotalDPS) or 0) end
+	return { dps = dps, ehp = g("TotalEHP"), life = g("Life"), es = g("EnergyShield"), maxhit = mh or 0,
+		FireResist = g("FireResist"), ColdResist = g("ColdResist"), LightningResist = g("LightningResist") }
+end
+
+-- Base de item: maior nível exigido <= maxlvl, do tipo pedido; `tag` (ex. int_armour) e `sub` (ex. Warstaff)
+-- filtram quando existem. Empate: nome. Determinístico.
+local function pick_base(itype, maxlvl, tag, sub)
+	local best
+	for id, b in pairs(data.itemBases) do
+		if b.type == itype and not id:find("Unique") and not b.hidden and (b.req and (b.req.level or 1) or 1) <= maxlvl
+			and (not tag or (b.tags and b.tags[tag])) and (sub == nil or b.subType == sub) and (sub ~= nil or b.subType == nil or itype ~= "Staff")
+			and not (b.tags and b.tags.not_for_sale) then
+			local lv = b.req and b.req.level or 1
+			if not best or lv > best.lv or (lv == best.lv and b.name < best.name) then best = { lv = lv, name = b.name } end
+		end
+	end
+	if not best and tag then return pick_base(itype, maxlvl, nil, sub) end
+	return best and best.name
+end
+
+local CLASS_ARMOUR = {
+	Witch = "int_armour", Sorceress = "int_armour", Monk = "dex_int_armour", Ranger = "dex_armour",
+	Huntress = "str_dex_armour", Warrior = "str_armour", Mercenary = "str_dex_armour", Druid = "str_int_armour",
+}
+
+local DMG_ELEMENTS = { "Fire", "Cold", "Lightning" }
+
+-- Equipamento-modelo "barato" (v1): bases do nível do personagem e mods T2–T3 realistas.
+-- Resistências elementais fecham 75% com a penalidade de -60% (135/140/140 no total).
+-- O dano vem da arma e de poucos mods compatíveis com as tags da habilidade principal.
+-- Devolve { slot = nome da base } do que foi equipado.
+function exc.budget_gear()
+	local act = main_active()
+	if not act then error("sem habilidade principal") end
+	local types = act.skillTypes or {}
+	local ge = act.activeEffect.grantedEffect
+	local lvl = math.min(build.characterLevel or 1, 80)
+	local tag = CLASS_ARMOUR[build.spec.curClassName or ""]
+	local isAttack = types[SkillType.Attack] and true or false
+	local isSpell = types[SkillType.Spell] and not isAttack
+	local element
+	for _, e in ipairs(DMG_ELEMENTS) do
+		if types[SkillType[e]] then element = element or e end
+	end
+	local items = {}
+	local function add(slot, itype, mods, sub)
+		local base = pick_base(itype, lvl, (itype ~= "Ring" and itype ~= "Amulet" and itype ~= "Belt") and tag or nil, sub)
+		if not base then return end
+		local text = "Rarity: RARE\nModelo " .. slot .. "\n" .. base .. "\nItem Level: 82\nQuality: 0\nImplicits: 0\n" .. table.concat(mods, "\n")
+		items[#items + 1] = { slot = slot, base = base, text = text }
+	end
+	add("Helmet", "Helmet", { "+75 to maximum Life", "+35% to Fire Resistance", "+35% to Cold Resistance" })
+	add("Body Armour", "Body Armour", { "+90 to maximum Life", "+35% to Lightning Resistance", "+30% to Fire Resistance" })
+	local gloves = { "+65 to maximum Life", "+35% to Cold Resistance", "+35% to Lightning Resistance" }
+	if isAttack then gloves[#gloves + 1] = "Adds 5 to 9 Physical Damage to Attacks" end
+	add("Gloves", "Gloves", gloves)
+	add("Boots", "Boots", { "+65 to maximum Life", "+30% to Fire Resistance", "25% increased Movement Speed" })
+	local ring1 = { "+55 to maximum Life", "+30% to Cold Resistance", "+30% to Lightning Resistance" }
+	if isAttack then ring1[#ring1 + 1] = "+150 to Accuracy Rating" end
+	add("Ring 1", "Ring", ring1)
+	add("Ring 2", "Ring", { "+55 to maximum Life", "+30% to Fire Resistance", "+30% to Cold Resistance" })
+	add("Belt", "Belt", { "+80 to maximum Life", "+30% to Lightning Resistance" })
+	add("Amulet", "Amulet", { "+55 to maximum Life", "+10% to all Elemental Resistances" })
+	if isSpell then
+		local w = { "+2 to Level of all Spell Skills", "70% increased Spell Damage", "18% increased Cast Speed" }
+		if element then w[#w + 1] = "50% increased " .. element .. " Damage" end
+		add("Weapon 1", "Wand", w)
+		add("Weapon 2", "Focus", { "+1 to Level of all Spell Skills", "40% increased Spell Damage" })
+	elseif isAttack then
+		local wt
+		local keys = {}
+		for k in pairs(ge.weaponTypes or {}) do if k ~= "None" then keys[#keys + 1] = k end end
+		table.sort(keys)
+		wt = keys[1]
+		if not wt then wt = "One Hand Mace" end
+		local w = { "110% increased Physical Damage", "Adds 18 to 32 Physical Damage", "14% increased Attack Speed" }
+		if element then w[#w + 1] = "Adds 20 to 35 " .. element .. " Damage" end
+		add("Weapon 1", wt, w, wt == "Staff" and "Warstaff" or nil)
+		if wt == "Bow" then add("Weapon 2", "Quiver", { "Adds 5 to 9 Physical Damage to Attacks" }) end
+	end
+	local out = {}
+	for _, it in ipairs(items) do
+		exc.equip(it.slot, it.text)
+		out[it.slot] = it.base
+	end
+	return out
+end
+
+-- Atributo escolhido nos nós de atributo do caminho (1 For, 2 Des, 3 Int): o maior requisito da gema principal.
+function exc.set_attribute_pref()
+	local act = main_active()
+	local gd = act and act.activeEffect and act.activeEffect.gemData
+	local idx = 1
+	if gd then
+		local best = -1
+		for i, k in ipairs { "reqStr", "reqDex", "reqInt" } do
+			if (gd[k] or 0) >= best then best = gd[k] or 0; idx = i end
+		end
+	end
+	build.spec.attributeIndex = idx
+	return idx
+end
+
+-- Suportes compatíveis com a habilidade principal (regra do próprio PoB), sem linhagem nem legado,
+-- nível exigido <= personagem, e de família diferente das já no grupo. Ordenados pelo nome.
+function exc.opt_support_candidates()
+	local act = main_active()
+	if not act then error("sem habilidade principal") end
+	local g = main_group()
+	local fam, have = {}, {}
+	for _, gem in ipairs(g.gemList) do
+		if gem.gemData then
+			have[gem.gemData.name] = true
+			if gem.gemData.gemFamily then fam[gem.gemData.gemFamily] = true end
+		end
+	end
+	local seen, res = {}, {}
+	for _, gd in pairs(build.data.gems) do
+		local ge = gd.grantedEffect
+		if ge and ge.support and not ge.isLineage and not ge.legacy and not ge.fromItem and not ge.fromTree and not seen[gd.name] and not have[gd.name]
+			and not (gd.gemFamily and fam[gd.gemFamily]) then
+			local req = ge.levels and ge.levels[1] and ge.levels[1].levelRequirement or 1
+			if req <= (build.characterLevel or 1) and calcLib.canGrantedEffectSupportActiveSkill(ge, act) then
+				seen[gd.name] = true
+				res[#res + 1] = gd.name
+			end
+		end
+	end
+	table.sort(res)
+	return res
+end
+
+local function gem_by_name(name)
+	local found
+	for id, gd in pairs(build.data.gems) do
+		if gd.name == name and gd.grantedEffect and (not found or id < found.id) then found = { id = id, gd = gd } end
+	end
+	return found and found.gd
+end
+
+-- Mede cada suporte acrescentado ao grupo principal (um por vez), como a lista de gemas do PoB faz.
+function exc.opt_eval_supports(names)
+	local g = main_group()
+	local calcFunc = build.calcsTab:GetMiscCalculator()
+	local fast = { nodeAlloc = true, requirementsItems = true, requirementsGems = true, skipEHP = true }
+	local res = {}
+	for _, name in ipairs(names) do
+		local gd = gem_by_name(name)
+		if gd then
+			local idx = #g.gemList + 1
+			g.gemList[idx] = {
+				level = build.skillsTab:ProcessGemLevel(gd), quality = 0, count = 1, enabled = true, enableGlobal1 = true, enableGlobal2 = true,
+				gemId = gd.id, nameSpec = gd.name, skillId = gd.grantedEffectId, gemData = gd,
+			}
+			local ok, out = pcall(calcFunc, nil, false, fast)
+			g.gemList[idx] = nil
+			if ok then
+				local s = opt_stats(out)
+				s.name = name
+				res[#res + 1] = s
+			end
+		end
+	end
+	return res
+end
+
+-- Acrescenta o suporte ao grupo principal de vez (e recalcula).
+function exc.opt_add_support(name)
+	local g = main_group()
+	local st = build.skillsTab
+	g.gemList[#g.gemList + 1] = {
+		nameSpec = name, level = nil, quality = 0, enabled = true, enableGlobal1 = true, enableGlobal2 = false, count = 1,
+		statSet = {}, statSetCalcs = {}, skillMinionSkillStatSetIndexLookup = {}, skillMinionSkillStatSetIndexLookupCalcs = {}, new = true,
+	}
+	st:ProcessSocketGroup(g)
+	local last = g.gemList[#g.gemList]
+	if last.errMsg or not last.gemData then
+		table.remove(g.gemList)
+		st:ProcessSocketGroup(g)
+		error("gema desconhecida: " .. name)
+	end
+	st:UpdateGlobalGemCountAssignments()
+	recalc()
+end
+
+-- Estado da árvore do otimizador: `exc.opt_base` = nós alocados no início (classe/ascendência).
+exc.opt = {}
+
+function exc.opt_mark_base()
+	local t = {}
+	for id in pairs(build.spec.allocNodes) do t[id] = true end
+	exc.opt.base = t
+end
+
+local function counts()
+	local used, asc = build.spec:CountAllocNodes()
+	return used, asc
+end
+
+-- Deixa a árvore = base + caminhos até `targets` (na ordem). Refaz a calculadora rápida.
+-- Devolve { points, asc_points, stats } (stats com EHP completo).
+function exc.opt_set_tree(targets)
+	local spec = build.spec
+	local base = exc.opt.base or {}
+	local extra = {}
+	for id, n in pairs(spec.allocNodes) do
+		if not base[id] and n.type ~= "ClassStart" and n.type ~= "AscendClassStart" then extra[#extra + 1] = id end
+	end
+	table.sort(extra)
+	for _, id in ipairs(extra) do
+		local n = spec.nodes[id]
+		if n and n.alloc then spec:DeallocNode(n) end
+	end
+	for _, id in ipairs(targets) do
+		local n = spec.nodes[id]
+		if not n then error("nó " .. tostring(id) .. " não existe") end
+		if not n.alloc then
+			if not n.path then error("nó " .. id .. " inalcançável") end
+			spec:AllocNode(n)
+		end
+	end
+	if GlobalCache and GlobalCache.cachedData then wipeGlobalCache() end
+	local calcFunc, baseOut = build.calcsTab.calcs.getMiscCalculator(build)
+	exc.opt.calc = calcFunc
+	local used, asc = counts()
+	return { points = used, asc_points = asc, stats = opt_stats(baseOut) }
+end
+
+-- Candidatos: notáveis e keystones alcançáveis a até `maxdist` nós, mais nós pequenos adjacentes (distância 1).
+-- Ascendência: só a escolhida. Devolve { id, name, type, cost, asc } ordenados por id.
+function exc.opt_tree_candidates(maxdist)
+	local spec = build.spec
+	local asc = spec.curAscendClassName
+	local res = {}
+	for id, n in pairs(spec.nodes) do
+		if not n.alloc and n.path and n.modKey ~= "" and n.type ~= "ClassStart" and n.type ~= "AscendClassStart"
+			and n.type ~= "Socket" and n.type ~= "Mastery" and not n.isMultipleChoiceOption and not n.isOnlyWeaponSet
+			and (not n.ascendancyName or n.ascendancyName == asc) then
+			local d = #n.path
+			local big = n.type == "Notable" or n.type == "Keystone"
+			if (big and d <= maxdist) or d == 1 then
+				res[#res + 1] = { id = id, name = n.dn or n.name or "", type = n.type or "", cost = d, asc = n.ascendancyName and true or false }
+			end
+		end
+	end
+	table.sort(res, function(a, b) return a.id < b.id end)
+	return res
+end
+
+-- Mede cada candidato (o caminho inteiro até ele) com a calculadora rápida. `ehp` = calcula EHP (mais lento).
+function exc.opt_eval_nodes(ids, ehp)
+	local spec = build.spec
+	local calcFunc = exc.opt.calc
+	if not calcFunc then error("opt_set_tree não foi chamado") end
+	local res = {}
+	for _, id in ipairs(ids) do
+		local n = spec.nodes[id]
+		if n and not n.alloc and n.path then
+			local add = {}
+			for _, p in ipairs(n.path) do add[p] = true end
+			local ok, out = pcall(calcFunc, { addNodes = add }, false, nil, not ehp)
+			if ok then
+				local s = opt_stats(out)
+				s.id = id
+				s.cost = #n.path
+				res[#res + 1] = s
+			end
+		end
+	end
+	return res
+end

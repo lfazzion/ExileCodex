@@ -55,6 +55,8 @@ pub enum Req {
     /// Efeito de alocar cada nó, um por vez, nas estatísticas `keys`.
     RankNodes { build: String, ids: Vec<u32>, keys: Vec<String> },
     Export { build: String, xml: bool },
+    /// Benchmark determinístico: configuração padrão do PoB + perfis de inimigo (`bench::profile`).
+    Bench { build: String, profiles: Vec<String> },
 }
 
 struct Active {
@@ -182,6 +184,19 @@ impl Service {
                     _ => self.dirty = true,
                 }
                 Ok(json!({"base": base, "rows": rows?}))
+            }
+            Req::Bench { build, profiles } => {
+                let defs = profiles
+                    .iter()
+                    .map(|n| crate::bench::profile(n).ok_or_else(|| anyhow!("perfil '{n}' desconhecido")))
+                    .collect::<Result<Vec<_>>>()?;
+                self.ensure(build)?;
+                let r = self.pob.bench(&defs);
+                // A build ficou com a configuração forçada: não serve de base nem de reserva.
+                // Descartada aqui (sem recarregar): o próximo pedido carrega o que precisar.
+                self.active = None;
+                self.dirty = false;
+                Ok(serde_json::to_value(r?)?)
             }
             Req::Export { build, xml } => {
                 self.ensure(build)?;

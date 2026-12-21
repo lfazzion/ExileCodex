@@ -9,6 +9,8 @@
 mod config;
 mod data;
 mod history;
+mod maps;
+mod model;
 mod mouse;
 mod rare;
 mod sys;
@@ -65,12 +67,16 @@ const WM_BALLOON: u32 = WM_APP + 3;
 const WM_HISTORY: u32 = WM_APP + 4;
 /// Clique do meio com modificador (vindo do gancho do mouse); wparam = ação.
 const WM_MOUSE_ACT: u32 = WM_APP + 5;
+/// O contador da coleta de dados mudou: atualiza a dica da bandeja.
+const WM_SEED: u32 = WM_APP + 6;
 const TRAY_ID: u32 = 1;
 const CMD_REFRESH: usize = 101;
 const CMD_LOG: usize = 102;
 const CMD_QUIT: usize = 103;
 const CMD_HISTORY: usize = 104;
 const CMD_CLEAR: usize = 105;
+const CMD_SEED: usize = 106;
+const CMD_MAPS: usize = 107;
 const BALLOON_TITLE: &str = "ExileCodex ativo";
 
 static CFG: OnceLock<config::Config> = OnceLock::new();
@@ -86,7 +92,12 @@ fn tip_text() -> String {
         (None, Some(m)) => m.label(),
         _ => "-".into(),
     };
-    format!("ExileCodex \u{2014} {} preço \u{b7} {} histórico", short(&c.price_key, &c.price_mouse), short(&c.history_key, &c.history_mouse))
+    format!(
+        "ExileCodex \u{2014} {} preço \u{b7} {} histórico{}",
+        short(&c.price_key, &c.price_mouse),
+        short(&c.history_key, &c.history_mouse),
+        model::seed_tip()
+    )
 }
 
 fn balloon_text() -> String {
@@ -383,6 +394,7 @@ fn price_label() -> String {
 
 fn on_price(hwnd: HWND) {
     sys::log("preço: toque no jogo");
+    model::note_f2();
     let d = data::current();
     let prev = sys::snapshot();
     let text = copy_text();
@@ -616,6 +628,14 @@ fn tray_add(hwnd: HWND) {
     sys::log(&format!("bandeja: ícone adicionado, ok={ok}"));
 }
 
+/// Atualiza só a dica (tooltip) do ícone.
+fn tray_tip(hwnd: HWND) {
+    let mut n = nid(hwnd);
+    n.uFlags = NIF_TIP;
+    copy_wide(&mut n.szTip, &tip_text());
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) };
+}
+
 fn balloon(hwnd: HWND, text: &str) {
     let mut n = nid(hwnd);
     n.uFlags = NIF_INFO;
@@ -641,7 +661,10 @@ fn tray_menu(hwnd: HWND) {
         AppendMenuW(m, MF_STRING, CMD_HISTORY, sys::wide(&format!("Ver histórico ({})", history::len())).as_ptr());
         AppendMenuW(m, MF_STRING, CMD_CLEAR, sys::wide("Limpar histórico").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
+        AppendMenuW(m, MF_STRING, CMD_MAPS, sys::wide("Tempo de mapas").as_ptr());
         AppendMenuW(m, MF_STRING, CMD_REFRESH, sys::wide("Atualizar preços agora").as_ptr());
+        let seed_flags = if model::seed_on() { MF_STRING | MF_CHECKED } else { MF_STRING };
+        AppendMenuW(m, seed_flags, CMD_SEED, sys::wide("Coletar dados de preço (segundo plano)").as_ptr());
         AppendMenuW(m, MF_STRING, CMD_LOG, sys::wide("Abrir log").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, CMD_QUIT, sys::wide("Sair").as_ptr());
@@ -661,7 +684,24 @@ fn on_command(hwnd: HWND, id: usize) {
             data::refresh_now();
             balloon(hwnd, "Atualizando preços em segundo plano.");
         }
+        CMD_SEED => {
+            let on = !model::seed_on();
+            model::set_seed(on);
+            if let Err(e) = config::save_seed(on) {
+                sys::log(&format!("config: não consegui gravar seed: {e}"));
+            }
+            sys::log(&format!("coleta de dados de preço: {}", if on { "ligada" } else { "desligada" }));
+            tray_tip(hwnd);
+            balloon(
+                hwnd,
+                if on { "Coleta de dados de preço ligada: poucas buscas por minuto, pausa quando você consulta." } else { "Coleta de dados de preço desligada." },
+            );
+        }
         CMD_HISTORY => on_history(hwnd),
+        CMD_MAPS => {
+            GEN.fetch_add(1, Ordering::SeqCst);
+            show(hwnd, maps::popup_lines(), false, Mode::List);
+        }
         CMD_CLEAR => {
             history::clear();
             on_history_changed(hwnd);
@@ -718,6 +758,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_HISTORY => {
             on_history_changed(hwnd);
+            0
+        }
+        WM_SEED => {
+            tray_tip(hwnd);
             0
         }
         WM_RARE => {
@@ -786,6 +830,7 @@ fn main() {
         history::load();
         data::load_from_disk();
         data::spawn_refresher();
+        maps::spawn(cfg().client_log.clone());
 
         let hinst = GetModuleHandleW(null());
         let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -816,6 +861,7 @@ fn main() {
         }
         SetLayeredWindowAttributes(hwnd, 0, ALPHA, LWA_ALPHA);
         rare::init_notify(hwnd as usize, notify_history);
+        model::init(hwnd as usize, WM_SEED, cfg().seed);
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(sys::wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
         tray_add(hwnd);

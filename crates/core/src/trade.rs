@@ -494,7 +494,8 @@ impl Rates {
 #[derive(Debug, Clone)]
 pub struct TradeOpts {
     pub rates: Option<Rates>,
-    /// `online` (vendedor presente), `securable` (compra instantânea), `available` ou `any`.
+    /// `securable` (compra instantânea, aba de mercador; vendedor pode estar offline), `available`
+    /// (instantânea + em pessoa), `online` (em pessoa, por sussurro) ou `any`.
     pub status: String,
     /// Quantos anúncios baixar (máx. 10 por requisição).
     pub fetch_n: usize,
@@ -510,7 +511,7 @@ pub struct TradeOpts {
 
 impl Default for TradeOpts {
     fn default() -> Self {
-        TradeOpts { rates: None, status: "online".into(), fetch_n: 10, median_n: 5, min_ratio: 0.9, relax: true, fresh: false }
+        TradeOpts { rates: None, status: "securable".into(), fetch_n: 10, median_n: 5, min_ratio: 0.9, relax: true, fresh: false }
     }
 }
 
@@ -842,6 +843,37 @@ struct RlEntry {
     ts_ms: u64,
     /// Só pode requisitar a partir daqui (ms desde a época).
     until_ms: u64,
+    /// Última linha `X-Rate-Limit-*` (limites) vista, no mesmo formato de `state`.
+    #[serde(default)]
+    limits: String,
+}
+
+/// Fração (0..1+) do limite mais cheio, dados limites e estado persistidos; hits cuja janela
+/// já passou (`age_s` >= período) não contam. Puro, para testes.
+pub fn load_of(state: &str, limits: &str, age_s: u64) -> f64 {
+    let lim: Vec<Rule> = limits.split(';').flat_map(parse_rules).collect();
+    let mut worst = 0.0f64;
+    for st in state.split(';').flat_map(parse_rules) {
+        if age_s >= st.period as u64 {
+            continue;
+        }
+        let max = lim.iter().filter(|l| l.period == st.period).map(|l| l.max).min();
+        if let Some(m) = max.filter(|m| *m > 0) {
+            worst = worst.max(st.max as f64 / m as f64);
+        }
+    }
+    worst
+}
+
+/// Quão perto do limite do servidor estamos (0..1), pelo estado gravado por qualquer processo
+/// (`kind`: "search" ou "fetch"). 1,0 = bloqueado agora. Sem informação: 0.
+pub fn rate_load(kind: &str) -> f64 {
+    let Some(e) = rl_load().get(kind).cloned() else { return 0.0 };
+    let now = now_ms();
+    if e.until_ms > now {
+        return 1.0;
+    }
+    load_of(&e.state, &e.limits, now.saturating_sub(e.ts_ms) / 1000)
 }
 
 fn rl_path() -> PathBuf {
@@ -863,9 +895,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn rl_store(kind: &str, state: &str, until_ms: u64) {
+fn rl_store(kind: &str, state: &str, limits: &str, until_ms: u64) {
     let mut m = rl_load();
-    m.insert(kind.to_string(), RlEntry { state: state.to_string(), ts_ms: now_ms(), until_ms });
+    m.insert(kind.to_string(), RlEntry { state: state.to_string(), ts_ms: now_ms(), until_ms, limits: limits.to_string() });
     if let Ok(b) = serde_json::to_vec(&m) {
         let _ = write_atomic(&rl_path(), &b);
     }
@@ -953,10 +985,12 @@ impl Http {
             if let (Some(rules), true) = (hdr("x-rate-limit-rules"), kind != "static") {
                 let (mut limits, mut state) = (Vec::new(), Vec::new());
                 let mut raw_state = Vec::new();
+                let mut raw_limits = Vec::new();
                 for r in rules.split(',') {
                     let r = r.trim().to_lowercase();
                     if let Some(l) = hdr(&format!("x-rate-limit-{r}")) {
                         limits.extend(parse_rules(&l));
+                        raw_limits.push(l);
                     }
                     if let Some(s) = hdr(&format!("x-rate-limit-{r}-state")) {
                         state.extend(parse_rules(&s));
@@ -964,13 +998,14 @@ impl Http {
                     }
                 }
                 let raw = raw_state.join(";");
+                let raw_lim = raw_limits.join(";");
                 match wait_needed(&limits, &state) {
                     Ok(w) => {
                         self.next_ok.insert(kind, Instant::now() + Duration::from_secs(w));
-                        rl_store(kind, &raw, now_ms() + w * 1000);
+                        rl_store(kind, &raw, &raw_lim, now_ms() + w * 1000);
                     }
                     Err(w) => {
-                        rl_store(kind, &raw, now_ms() + w * 1000);
+                        rl_store(kind, &raw, &raw_lim, now_ms() + w * 1000);
                         bail!("limite de requisições do trade: aguarde ~{w} s e tente de novo")
                     }
                 }
@@ -978,7 +1013,7 @@ impl Http {
             let text = resp.body_mut().with_config().limit(32 * 1024 * 1024).read_to_string()?;
             if status == 429 {
                 let w = retry_after.unwrap_or(10);
-                rl_store(kind, "429", now_ms() + (w + 1) * 1000);
+                rl_store(kind, "429", "", now_ms() + (w + 1) * 1000);
                 if w > MAX_WAIT_SECS || attempt == 1 {
                     bail!("limite de requisições do trade (429): aguarde {w} s");
                 }
@@ -1036,6 +1071,9 @@ pub struct Listing {
     pub divine: Option<f64>,
     pub indexed: Option<String>,
     pub seller_online: bool,
+    /// Compra instantânea (`listing.fee` presente): preço real, nunca isca.
+    #[serde(default)]
+    pub instant: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1064,6 +1102,12 @@ pub struct TradeEstimate {
     /// Veio do cache de itens parecidos (mesma base, mesmos mods em faixas de ~10%), não deste item exato.
     #[serde(default)]
     pub similar: bool,
+    /// Anúncios a exatamente 1 unidade de moeda não-divine (iscas de preço) deixados de fora de mín/mediana.
+    #[serde(default)]
+    pub baits: usize,
+    /// Compra instantânea extrema (< 20% do seguinte) deixada de fora (0 ou 1).
+    #[serde(default)]
+    pub outliers: usize,
 }
 
 #[derive(Deserialize)]
@@ -1086,6 +1130,7 @@ struct FetchItem {
 #[derive(Deserialize)]
 struct ListingJ {
     indexed: Option<String>,
+    fee: Option<u64>,
     price: Option<PriceJ>,
     account: Option<AccountJ>,
 }
@@ -1097,6 +1142,70 @@ struct PriceJ {
 #[derive(Deserialize)]
 struct AccountJ {
     online: Option<Value>,
+}
+
+/// Preço de exatamente 1 unidade de uma moeda que não é divine: isca de preço (price-fixing).
+pub fn is_bait(amount: f64, currency: &str) -> bool {
+    (amount - 1.0).abs() < 1e-9 && !matches!(currency, "divine" | "mirror" | "perfect" | "greater")
+}
+
+fn is_bait_listing(l: &Listing) -> bool {
+    !l.instant && is_bait(l.amount, &l.currency)
+}
+
+fn count_real(l: &[Listing]) -> usize {
+    l.iter().filter(|x| !is_bait_listing(x)).count()
+}
+
+fn to_listings(fetched: Vec<FetchItem>, rates: &Rates) -> Vec<Listing> {
+    fetched
+        .into_iter()
+        .filter_map(|f| {
+            let p = f.listing.price?;
+            let divine = rates.to_divine(p.amount, &p.currency);
+            Some(Listing {
+                amount: p.amount,
+                currency: p.currency,
+                divine,
+                indexed: f.listing.indexed,
+                seller_online: f.listing.account.and_then(|a| a.online).is_some_and(|o| !o.is_null()),
+                instant: f.listing.fee.is_some(),
+            })
+        })
+        .collect()
+}
+
+/// Resumo sem as iscas (1 unidade de moeda não-divine em anúncio por sussurro; só filtra se sobrarem
+/// ao menos 3 reais, senão usa todos). Compra instantânea nunca é isca.
+#[derive(Debug, PartialEq)]
+pub struct Summary {
+    /// Iscas deixadas de fora.
+    pub baits: usize,
+    /// Compra instantânea muito abaixo do seguinte (< 20%): descartada como valor extremo (0 ou 1).
+    pub outliers: usize,
+    /// Índice do anúncio mais barato considerado.
+    pub first: Option<usize>,
+    pub median_divine: Option<f64>,
+    pub median_n: usize,
+}
+
+pub fn summarize(listings: &[Listing], median_n: usize) -> Summary {
+    let real = count_real(listings);
+    let filter = real >= 3 && real < listings.len();
+    let mut used: Vec<usize> = (0..listings.len()).filter(|&i| !filter || !is_bait_listing(&listings[i])).collect();
+    // Compra instantânea é preço real; só um valor único e extremo (< 20% do seguinte) sai, e é informado.
+    let mut outliers = 0;
+    if used.len() >= 3 && listings[used[0]].instant {
+        if let (Some(a), Some(b)) = (listings[used[0]].divine, listings[used[1]].divine) {
+            if a < 0.2 * b {
+                used.remove(0);
+                outliers = 1;
+            }
+        }
+    }
+    let mut head: Vec<f64> = used.iter().take(median_n.max(1)).filter_map(|&i| listings[i].divine).collect();
+    let n = head.len();
+    Summary { baits: if filter { listings.len() - real } else { 0 }, outliers, first: used.first().copied(), median_divine: median(&mut head), median_n: n }
 }
 
 fn median(v: &mut [f64]) -> Option<f64> {
@@ -1327,6 +1436,16 @@ impl TradeClient {
         Ok(r.result.into_iter().flatten().collect())
     }
 
+    /// Busca de coleta de dados (sem cache de resultados): baixa até `n` anúncios a partir do
+    /// `skip`-ésimo da busca e os entrega ao destino (`set_listing_sink`). Devolve (total no
+    /// servidor, anúncios baixados).
+    pub fn seed_search(&mut self, league: &str, query: &Value, class: Option<&str>, skip: usize, n: usize) -> Result<(u32, usize)> {
+        let sr = self.search(league, query)?;
+        let ids: Vec<String> = sr.result.iter().skip(skip).take(n.clamp(1, 10)).cloned().collect();
+        let got = self.fetch(&ids, &sr.id, league, class)?;
+        Ok((sr.total, got.len()))
+    }
+
     /// Precifica o item. Resultado em cache (30 min) volta sem rede; senão faz 1 busca + 1 fetch
     /// (até 3 buscas se `relax` e houver poucos anúncios).
     pub fn price(&mut self, item: &Item, names: Option<&NameMap>, league: &str, opts: &TradeOpts) -> Result<TradeEstimate> {
@@ -1380,23 +1499,16 @@ impl TradeClient {
         let ids: Vec<String> = sr.result.iter().take(n).cloned().collect();
         let fetched = self.fetch(&ids, &sr.id, league, pl.category.as_deref())?;
         let rates = opts.rates.clone().unwrap_or_default();
-        let listings: Vec<Listing> = fetched
-            .into_iter()
-            .filter_map(|f| {
-                let p = f.listing.price?;
-                let divine = rates.to_divine(p.amount, &p.currency);
-                Some(Listing {
-                    amount: p.amount,
-                    currency: p.currency,
-                    divine,
-                    indexed: f.listing.indexed,
-                    seller_online: f.listing.account.and_then(|a| a.online).is_some_and(|o| !o.is_null()),
-                })
-            })
-            .collect();
-        let mut head: Vec<f64> = listings.iter().take(opts.median_n.max(1)).filter_map(|l| l.divine).collect();
-        let median_divine = median(&mut head);
-        let first = listings.first();
+        let mut listings = to_listings(fetched, &rates);
+        // Anúncios "baratos" a 1 unidade são iscas: se os 10 primeiros quase só têm isso, baixa mais 10.
+        let want_real = opts.median_n.max(3);
+        if n == 10 && sr.result.len() > 10 && count_real(&listings) < want_real && listings.iter().any(is_bait_listing) {
+            let more: Vec<String> = sr.result.iter().skip(10).take(10).cloned().collect();
+            let extra = self.fetch(&more, &sr.id, league, pl.category.as_deref())?;
+            listings.extend(to_listings(extra, &rates));
+        }
+        let sm = summarize(&listings, opts.median_n);
+        let first = sm.first.and_then(|i| listings.get(i));
         let mut warnings = pl.warnings.clone();
         if listings.iter().any(|l| l.divine.is_none()) {
             warnings.push("há preços em moeda sem taxa conhecida (fora da mediana)".into());
@@ -1406,9 +1518,9 @@ impl TradeClient {
             total: sr.total,
             min_amount: first.map(|l| l.amount),
             min_currency: first.map(|l| l.currency.clone()),
-            min_divine: listings.first().and_then(|l| l.divine),
-            median_divine,
-            median_n: head.len(),
+            min_divine: first.and_then(|l| l.divine),
+            median_divine: sm.median_divine,
+            median_n: sm.median_n,
             matched: pl.matched.len(),
             unmatched: pl.unmatched.clone(),
             ignored: pl.ignored,
@@ -1419,6 +1531,8 @@ impl TradeClient {
             warnings,
             cached_age_secs: None,
             similar: false,
+            baits: sm.baits,
+            outliers: sm.outliers,
         })
     }
 }
@@ -1516,7 +1630,7 @@ mod cache_tests {
         TradeEstimate {
             league: "L".into(), total: 1, listings: vec![], min_amount: None, min_currency: None, min_divine: None,
             median_divine: None, median_n: 0, matched: 0, unmatched: vec![], ignored: 0, relaxed: 0, url: String::new(),
-            query: Value::Null, warnings: vec![], cached_age_secs: None, similar: false,
+            query: Value::Null, warnings: vec![], cached_age_secs: None, similar: false, baits: 0, outliers: 0,
         }
     }
 
@@ -1540,5 +1654,98 @@ mod cache_tests {
         c2.entries.push_back(CacheEntry { key: "old".into(), ts: now_secs() - RESULT_TTL_SECS - 5, est: est() });
         assert!(c2.get("old").is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod bait_tests {
+    use super::*;
+
+    fn l(amount: f64, cur: &str, div: f64) -> Listing {
+        Listing { amount, currency: cur.into(), divine: Some(div), indexed: None, seller_online: true, instant: false }
+    }
+
+    #[test]
+    fn bait_is_one_unit_of_non_divine() {
+        assert!(is_bait(1.0, "exalted"));
+        assert!(is_bait(1.0, "regal"));
+        assert!(!is_bait(1.0, "divine"));
+        assert!(!is_bait(1.0, "mirror"));
+        assert!(!is_bait(2.0, "exalted"));
+        assert!(!is_bait(1.5, "exalted"));
+    }
+
+    #[test]
+    fn median_skips_baits_when_enough_real() {
+        // 6 iscas a 1 ex (0,005 div) e 5 reais.
+        let mut v: Vec<Listing> = (0..6).map(|_| l(1.0, "exalted", 0.005)).collect();
+        v.extend([l(10.0, "exalted", 0.05), l(12.0, "exalted", 0.06), l(15.0, "exalted", 0.075), l(20.0, "exalted", 0.1), l(30.0, "exalted", 0.15)]);
+        let s = summarize(&v, 5);
+        assert_eq!(s.baits, 6);
+        assert_eq!(s.first, Some(6));
+        assert_eq!(s.median_n, 5);
+        assert_eq!(s.median_divine, Some(0.075));
+        assert_eq!(count_real(&v), 5);
+    }
+
+    #[test]
+    fn keeps_everything_with_fewer_than_three_real() {
+        let mut v: Vec<Listing> = (0..8).map(|_| l(1.0, "exalted", 0.005)).collect();
+        v.extend([l(10.0, "exalted", 0.05), l(12.0, "exalted", 0.06)]);
+        let s = summarize(&v, 5);
+        assert_eq!(s.baits, 0);
+        assert_eq!(s.first, Some(0));
+        assert_eq!(s.median_divine, Some(0.005));
+        // sem iscas: tudo igual a antes
+        let clean = vec![l(2.0, "exalted", 0.01), l(3.0, "exalted", 0.015), l(4.0, "exalted", 0.02)];
+        let s = summarize(&clean, 5);
+        assert_eq!((s.baits, s.first, s.median_divine), (0, Some(0), Some(0.015)));
+    }
+
+    #[test]
+    fn rate_load_decays_with_window() {
+        let lim = "5:10:60,15:60:300,30:300:1800";
+        assert_eq!(load_of("1:10:0,1:60:0", lim, 0), 0.2);
+        assert!((load_of("1:10:0,9:60:0", lim, 5) - 0.6).abs() < 1e-9);
+        // a janela de 10 s já passou: só conta a de 60 s
+        assert!((load_of("4:10:0,9:60:0", lim, 20) - 0.6).abs() < 1e-9);
+        assert_eq!(load_of("4:10:0", lim, 20), 0.0);
+        assert_eq!(load_of("", lim, 0), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod instant_tests {
+    use super::*;
+
+    fn l(amount: f64, div: f64, instant: bool) -> Listing {
+        Listing { amount, currency: "exalted".into(), divine: Some(div), indexed: None, seller_online: true, instant }
+    }
+
+    #[test]
+    fn instant_buyout_is_never_bait() {
+        // Compra instantânea a 1 ex é preço real: nada é descartado como isca.
+        let v: Vec<Listing> = [1.0, 1.0, 1.5, 2.0, 3.0].iter().map(|&a| l(a, a / 200.0, true)).collect();
+        let s = summarize(&v, 5);
+        assert_eq!((s.baits, s.outliers, s.first), (0, 0, Some(0)));
+        assert_eq!(s.median_divine, Some(1.5 / 200.0));
+        // Mistura: só o sussurro a 1 ex é isca.
+        let mut m = vec![l(1.0, 0.005, false), l(1.0, 0.005, true)];
+        m.extend([l(3.0, 0.015, false), l(4.0, 0.02, false), l(5.0, 0.025, true)]);
+        let s = summarize(&m, 5);
+        assert_eq!(s.baits, 1);
+        assert_eq!(s.first, Some(1));
+    }
+
+    #[test]
+    fn single_extreme_instant_outlier_is_trimmed_and_reported() {
+        let v = vec![l(1.0, 0.001, true), l(10.0, 0.05, true), l(11.0, 0.055, true), l(12.0, 0.06, true)];
+        let s = summarize(&v, 5);
+        assert_eq!(s.outliers, 1);
+        assert_eq!(s.first, Some(1));
+        assert_eq!(s.median_n, 3);
+        // 1 ex seguido de 2 ex (>= 20%): é o preço de mercado.
+        let ok = vec![l(1.0, 0.005, true), l(2.0, 0.01, true), l(3.0, 0.015, true)];
+        assert_eq!(summarize(&ok, 5).outliers, 0);
     }
 }

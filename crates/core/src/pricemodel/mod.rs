@@ -11,8 +11,10 @@
 //! ao "preço dos anúncios comparáveis", a mesma semântica da mediana do `TradeEstimate`.
 
 mod data;
+mod gate;
 mod ingest;
 mod model;
+pub mod seed;
 mod store;
 
 use std::path::Path;
@@ -23,7 +25,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub use ingest::{parse_listing, parse_value, Parsed};
-pub use model::{ClassReport, ConfBucket, Report};
+pub use gate::{Assessment, ClassGate, Gate, assess, instant_of, recompute};
+pub use model::{ClassOverview, ClassReport, ClassStat, ConfBucket, Report};
 
 use crate::item::{Item, ModKind, Rarity};
 use crate::names::NameMap;
@@ -72,6 +75,9 @@ pub struct Query {
     pub base: Option<String>,
     pub ilvl: Option<u16>,
     pub corrupted: bool,
+    /// Tipo de anúncio buscado: `Some(true)` compra instantânea (`securable`), `Some(false)` sussurro
+    /// (`online`), `None` indiferente. Anúncios de outro tipo contam menos na previsão.
+    pub instant: Option<bool>,
     /// (`explicit.stat_N`, valor com sinal; médio se houver faixa)
     pub stats: Vec<(String, f64)>,
 }
@@ -166,6 +172,34 @@ impl PriceStore {
         self.lock().backtest(max_per_class, now_s())
     }
 
+    pub fn league(&self) -> String {
+        self.lock().league.clone()
+    }
+
+    /// Backtest sobre uma cópia dos dados: o armazém continua livre para gravar e prever.
+    pub fn backtest_snapshot(&self, max_per_class: usize) -> Report {
+        let mut snap = self.lock().snapshot();
+        snap.backtest(max_per_class, now_s())
+    }
+
+    pub fn class_overview(&self) -> Vec<ClassOverview> {
+        self.lock().class_overview()
+    }
+
+    /// (base, classe) de tudo o que já foi visto.
+    pub fn bases(&self) -> Vec<(String, String)> {
+        self.lock().bases()
+    }
+
+    pub fn class_of_base(&self, base: &str) -> Option<String> {
+        self.lock().class_of_base(base)
+    }
+
+    /// Stats da classe (com ao menos `min_n` ocorrências) e o peso aprendido de cada um.
+    pub fn class_stats(&self, class: &str, min_n: usize) -> Vec<ClassStat> {
+        self.lock().class_stats(class, min_n)
+    }
+
     /// Destino para `TradeClient::set_listing_sink`.
     pub fn sink(&self) -> StoreSink {
         StoreSink { store: self.clone() }
@@ -190,7 +224,7 @@ pub fn query_for(item: &Item, names: Option<&NameMap>, stats: &StatDb) -> Option
             }
         }
     }
-    Some(Query { class, base: plan.type_en, ilvl: item.item_level, corrupted: item.flags.corrupted, stats: out })
+    Some(Query { class, base: plan.type_en, ilvl: item.item_level, corrupted: item.flags.corrupted, instant: Some(true), stats: out })
 }
 
 /// Implementação de `ListingSink`: guarda cada anúncio baixado pelo `TradeClient`.

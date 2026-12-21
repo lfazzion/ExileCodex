@@ -57,6 +57,15 @@ enum Cmd {
         /// Não consultar o trade2 para raros/mágicos/bases
         #[arg(long)]
         no_trade: bool,
+        /// Responder só pelo modelo local de preço (sem trade), mesmo com confiança baixa
+        #[arg(long)]
+        modelo_only: bool,
+        /// Não usar o modelo local: sempre consultar o trade
+        #[arg(long)]
+        sem_modelo: bool,
+        /// securable (compra instantânea) | available | online (em pessoa) | any
+        #[arg(long, default_value = "securable")]
+        status: String,
     },
     /// Calcula e compara builds com o Path of Building
     Build(cmd_build::Args),
@@ -66,11 +75,14 @@ enum Cmd {
     Trade(cmd_trade::Args),
     /// Conselheiro: o que vender/guardar e lista de compras da build
     Advise(cmd_advise::Args),
+    /// Modelo local de preço: situação, limiares e coleta de dados
+    Model(cmd_model::Args),
 }
 
 mod cmd_advise;
 mod cmd_build;
 mod cmd_filter;
+mod cmd_model;
 mod cmd_trade;
 
 fn main() -> Result<()> {
@@ -78,11 +90,14 @@ fn main() -> Result<()> {
     let cache_path = cli.cache.clone().unwrap_or_else(default_cache_path);
     match cli.cmd {
         Cmd::Sync { league } => sync(&cache_path, league.as_deref(), cli.json),
-        Cmd::Price { file, no_trade } => price(&cache_path, file, no_trade, cli.json),
+        Cmd::Price { file, no_trade, modelo_only, sem_modelo, status } => {
+            price(&cache_path, file, PriceFlags { no_trade, modelo_only, sem_modelo, status }, cli.json)
+        }
         Cmd::Build(a) => cmd_build::run(a, cli.json),
         Cmd::Filter(a) => cmd_filter::run(a, cli.json),
         Cmd::Trade(a) => cmd_trade::run(a, cli.json),
         Cmd::Advise(a) => cmd_advise::run(a, cli.json),
+        Cmd::Model(a) => cmd_model::run(a, cli.json),
     }
 }
 
@@ -106,7 +121,15 @@ fn sync(path: &PathBuf, league: Option<&str>, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn price(path: &PathBuf, file: Option<PathBuf>, no_trade: bool, json: bool) -> Result<()> {
+struct PriceFlags {
+    no_trade: bool,
+    modelo_only: bool,
+    sem_modelo: bool,
+    status: String,
+}
+
+fn price(path: &PathBuf, file: Option<PathBuf>, fl: PriceFlags, json: bool) -> Result<()> {
+    let no_trade = fl.no_trade;
     let text = match file {
         Some(f) => std::fs::read_to_string(&f).with_context(|| format!("lendo {}", f.display()))?,
         None => {
@@ -174,7 +197,29 @@ fn price(path: &PathBuf, file: Option<PathBuf>, no_trade: bool, json: bool) -> R
                 }),
                 ..TradeOpts::default()
             };
-            let est = trade::price_item_with(&it, names.as_ref(), &cache.league, &opts)?;
+            let opts = TradeOpts { status: fl.status.clone(), ..opts };
+            let rates = opts.rates.clone();
+            let mut client = trade::TradeClient::new(it.lang)?;
+            let store = cmd_model::attach_sink(&mut client, &cache.league, rates.clone());
+            // Modelo local: responde sem trade só se a confiança passa do limiar da classe (ou com --modelo-only).
+            let mut guess = None;
+            if let (Some(store), false, true) = (&store, fl.sem_modelo, matches!(it.rarity, Rarity::Rare | Rarity::Magic)) {
+                let gate = exc_core::pricemodel::Gate::load(&cache.league);
+                guess = exc_core::pricemodel::assess(store, &gate, &it, names.as_ref(), &client.stats, &fl.status);
+                if let Some(a) = guess.as_ref().filter(|a| a.trusted || fl.modelo_only) {
+                    if json {
+                        println!("{}", cmd_model::model_json(a, rates.as_ref()));
+                    } else {
+                        println!("{name}: {}", cmd_model::model_line(a, rates.as_ref()));
+                    }
+                    return Ok(());
+                }
+            }
+            if fl.modelo_only {
+                println!("{name}: modelo sem previsão para este item (poucos anúncios parecidos); rode sem --modelo-only");
+                return Ok(());
+            }
+            let est = client.price(&it, names.as_ref(), &cache.league, &opts)?;
             if json {
                 println!("{}", serde_json::to_string(&est)?);
             } else {
@@ -183,12 +228,17 @@ fn price(path: &PathBuf, file: Option<PathBuf>, no_trade: bool, json: bool) -> R
                     (Some(a), Some(c)) => format!("{a} {c}"),
                     _ => "?".into(),
                 };
+                if let Some(g) = guess.as_ref() {
+                    println!("{}", cmd_model::model_line(g, opts.rates.as_ref()));
+                }
                 println!(
-                    "{name}: mín {min} | mediana {med} | {} anúncios | {}/{} mods{}",
+                    "{name}: mín {min} | mediana {med} | {} anúncios | {}/{} mods{}{}{}",
                     est.total,
                     est.matched,
                     est.matched + est.unmatched.len(),
-                    if est.relaxed > 0 { " | busca relaxada" } else { "" }
+                    if est.relaxed > 0 { " | busca relaxada" } else { "" },
+                    if est.baits > 0 { format!(" | iscas ignoradas: {}", est.baits) } else { String::new() },
+                    if est.outliers > 0 { " | valor extremo descartado: 1" } else { "" }
                 );
                 println!("{}", est.url);
             }

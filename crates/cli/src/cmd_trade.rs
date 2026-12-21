@@ -51,8 +51,8 @@ struct Common {
     /// Liga (padrão: a do cache de preços; senão a liga atual conhecida)
     #[arg(long)]
     league: Option<String>,
-    /// online | securable | available | any
-    #[arg(long, default_value = "online")]
+    /// securable (compra instantânea) | available (instantânea + em pessoa) | online (em pessoa) | any
+    #[arg(long, default_value = "securable")]
     status: String,
     /// Não afrouxar a busca quando houver poucos anúncios
     #[arg(long)]
@@ -128,6 +128,7 @@ fn price(c: Common, json: bool) -> Result<()> {
     let cx = ctx(&c);
     let names = names_for(&it)?;
     let mut client = TradeClient::new(it.lang)?;
+    crate::cmd_model::attach_sink(&mut client, &cx.league, cx.rates.clone());
     let est = client.price(&it, names.as_ref(), &cx.league, &cx.opts)?;
     if json {
         println!("{}", serde_json::to_string(&est)?);
@@ -170,8 +171,9 @@ fn print_est(it: &Item, e: &TradeEstimate, rates: Option<&Rates>) {
         println!("{label}: sem anúncios ({} no total) | {} mods casados, {} sem par | {}", e.total, e.matched, e.unmatched.len(), e.url);
     } else {
         let first = &e.listings[0];
-        let mut s = format!("{label}: mín {} {}", fmt_num(first.amount), first.currency);
-        if let (Some(d), true) = (e.min_divine, first.currency != "divine") {
+        let (amount, currency) = (e.min_amount.unwrap_or(first.amount), e.min_currency.clone().unwrap_or_else(|| first.currency.clone()));
+        let mut s = format!("{label}: mín {} {}", fmt_num(amount), currency);
+        if let (Some(d), true) = (e.min_divine, currency != "divine") {
             s.push_str(&format!(" ({})", fmt_div(d, rates)));
         }
         if let Some(m) = e.median_divine {
@@ -186,6 +188,12 @@ fn print_est(it: &Item, e: &TradeEstimate, rates: Option<&Rates>) {
         ));
         if e.relaxed > 0 {
             s.push_str(&format!(" | busca afrouxada (nível {})", e.relaxed));
+        }
+        if e.baits > 0 {
+            s.push_str(&format!(" | iscas ignoradas: {}", e.baits));
+        }
+        if e.outliers > 0 {
+            s.push_str(" | valor extremo descartado: 1");
         }
         s.push_str(&format!(" | {}", e.url));
         println!("{s}");

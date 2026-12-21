@@ -195,11 +195,13 @@ pub struct LiveTrade {
     pub opts: TradeOpts,
     en: Option<TradeClient>,
     pt: Option<TradeClient>,
+    /// Armazém do modelo de preço: recebe os anúncios baixados (`PriceStore::sink`).
+    pub store: Option<crate::pricemodel::PriceStore>,
 }
 
 impl LiveTrade {
     pub fn new(league: &str, rates: Option<Rates>) -> LiveTrade {
-        LiveTrade { league: league.into(), opts: TradeOpts { rates, ..TradeOpts::default() }, en: None, pt: None }
+        LiveTrade { league: league.into(), opts: TradeOpts { rates, ..TradeOpts::default() }, en: None, pt: None, store: None }
     }
 }
 
@@ -207,7 +209,11 @@ impl TradeSource for LiveTrade {
     fn quote(&mut self, it: &Item, names: Option<&NameMap>) -> Result<Quote> {
         let slot = if it.lang == Lang::PtBr { &mut self.pt } else { &mut self.en };
         if slot.is_none() {
-            *slot = Some(TradeClient::new(it.lang)?);
+            let mut c = TradeClient::new(it.lang)?;
+            if let Some(s) = &self.store {
+                c.set_listing_sink(Box::new(s.sink()));
+            }
+            *slot = Some(c);
         }
         let e = slot.as_mut().expect("cliente criado").price(it, names, &self.league, &self.opts)?;
         Ok(Quote { min_div: e.min_divine, median_div: e.median_divine, total: e.total, matched: e.matched, url: e.url })

@@ -86,6 +86,48 @@ enum Sub {
         #[arg(short, default_value_t = 10)]
         n: usize,
     },
+    /// Benchmark de força: configuração padrão igual para todas (descarta a Configuration da build), ranking e métricas
+    Bench {
+        /// Códigos de build (pobb.in, poe.ninja "Path of Building export"), URLs do pobb.in/pastebin, arquivos .xml, ou new:Classe/Ascendência@nível
+        sources: Vec<String>,
+        /// Arquivo de texto com uma fonte por linha (linhas vazias e # são ignoradas)
+        #[arg(long)]
+        lista: Option<PathBuf>,
+        /// pinnacle (chefe), mapping (raro de mapa nível 79) ou both
+        #[arg(long, default_value = "both")]
+        perfil: String,
+        /// Ordem do ranking: forca (DPS x resistência), clear (mapas/h estimados) ou ambos
+        #[arg(long, default_value = "forca")]
+        ordenar: String,
+    },
+    /// Otimizador (protótipo): suportes e árvore para uma habilidade, com equipamento-modelo barato
+    Otimizar {
+        /// Classe/Ascendência@nível, em inglês. Ex.: Witch/Infernalist@90
+        classe: String,
+        /// Habilidade principal (nome da gema em inglês). Ex.: Fireball
+        skill: String,
+        /// Máximo de suportes
+        #[arg(long, default_value_t = 5)]
+        suportes: usize,
+        /// Largura do feixe na árvore
+        #[arg(long, default_value_t = 3)]
+        feixe: usize,
+        /// Distância máxima (nós) até um notável candidato
+        #[arg(long, default_value_t = 6)]
+        dist: u32,
+        /// EHP mínimo (abaixo dele o objetivo é penalizado)
+        #[arg(long, default_value_t = 0.0)]
+        ehp_min: f64,
+        /// Menor golpe máximo mínimo
+        #[arg(long, default_value_t = 0.0)]
+        golpe_min: f64,
+        /// Limite de avaliações na árvore
+        #[arg(long, default_value_t = 20000)]
+        max_aval: usize,
+        /// Sem o equipamento-modelo (build pelada)
+        #[arg(long)]
+        sem_equip: bool,
+    },
     /// Lista os grupos de gemas da build e a habilidade principal
     Skills { build: String },
     /// Busca na árvore passiva
@@ -208,6 +250,25 @@ pub fn run(a: Args, json: bool) -> Result<()> {
             print_diff(&Snap::from(r.before), &Snap::from(r.after), json)
         }
         Sub::Rank { build, search, nodes, limit, by, n } => rank(&eng, build, search, nodes, limit, by, n, json),
+        Sub::Bench { sources, lista, perfil, ordenar } => bench(&eng, sources, lista, &perfil, &ordenar, json),
+        Sub::Otimizar { classe, skill, suportes, feixe, dist, ehp_min, golpe_min, max_aval, sem_equip } => {
+            let (cls, lvl) = classe.split_once('@').unwrap_or((&classe, "90"));
+            let (cls, asc) = cls.split_once('/').unwrap_or((cls, ""));
+            let p = exc_pob::optimize::OptParams {
+                class: cls.trim().to_string(),
+                ascend: asc.trim().to_string(),
+                level: lvl.trim().parse().context("nível inválido (Classe/Ascendência@nível)")?,
+                skill: skill.trim().to_string(),
+                max_supports: suportes,
+                beam: feixe,
+                max_dist: dist,
+                ehp_min,
+                min_hit: golpe_min,
+                max_evals: max_aval,
+                gear: !sem_equip,
+            };
+            otimizar(&p, json)
+        }
         Sub::Skills { build } => {
             let text = input(&build)?;
             let r: SkillsOut = eng.ask(&Req::Skills { build: text })?;
@@ -594,4 +655,216 @@ fn short(k: &str) -> &str {
         "EnergyShield" => "ES",
         k => k,
     }
+}
+
+/// `exc build bench`: mesma configuração para todas as builds (ver `exc_pob::bench`), métricas por perfil e ranking.
+fn bench(eng: &Engine, sources: Vec<String>, lista: Option<PathBuf>, perfil: &str, ordenar: &str, json: bool) -> Result<()> {
+    use exc_pob::bench::{self as pb, BenchBuild, RawBench};
+
+    let profiles = pb::profiles_for(perfil)?;
+    let names: Vec<String> = profiles.iter().map(|p| p.name.to_string()).collect();
+    let mut args = sources;
+    if let Some(f) = &lista {
+        let text = std::fs::read_to_string(f).with_context(|| format!("lendo {}", f.display()))?;
+        args.extend(pb::list_lines(&text));
+    }
+    if args.is_empty() {
+        bail!("nenhuma build: passe códigos, URLs do pobb.in, arquivos ou new:... (ou --lista arquivo)");
+    }
+    // Tudo é lido ANTES de abrir o PoB em processo (ele muda o diretório atual).
+    let t0 = std::time::Instant::now();
+    let mut srcs = Vec::new();
+    let mut errors: Vec<(String, String)> = Vec::new();
+    for a in &args {
+        match pb::resolve_source(a) {
+            Ok(s) => srcs.push(s),
+            Err(e) => errors.push((a.chars().take(60).collect(), format!("{e:#}"))),
+        }
+    }
+    if timing() {
+        eprintln!("[tempo] fontes: {:.2?}", t0.elapsed());
+    }
+    let mut results: Vec<BenchBuild> = Vec::new();
+    let total = srcs.len();
+    for (i, s) in srcs.iter().enumerate() {
+        if !json && total > 1 {
+            eprint!("\r[{}/{}] {:<40}", i + 1, total, s.label.chars().take(40).collect::<String>());
+        }
+        match eng.ask::<RawBench>(&Req::Bench { build: s.text.clone(), profiles: names.clone() }) {
+            Ok(raw) => results.push(BenchBuild::from_raw(&s.label, raw)),
+            Err(e) => errors.push((s.label.clone(), format!("{e:#}"))),
+        }
+    }
+    if !json && total > 1 {
+        eprint!("\r{:<60}\r", "");
+    }
+    if timing() {
+        eprintln!("[tempo] bench de {} build(s): {:.2?}", total, t0.elapsed());
+    }
+    if results.is_empty() {
+        for (s, e) in &errors {
+            eprintln!("falhou: {s}: {e}");
+        }
+        bail!("nenhuma build pôde ser calculada");
+    }
+    let order = pb::Order::parse(ordenar)?;
+    let mode = pb::rank_by(&mut results, order);
+
+    if json {
+        let cfg_profiles: Vec<Value> = profiles
+            .iter()
+            .map(|p| json!({"name": p.name, "label": p.label, "input": p.to_lua_json()["input"]}))
+            .collect();
+        let out = json!({
+            "config": {"reset": pb::RESET_NOTE, "profiles": cfg_profiles, "defaults_kept": pb::KEPT_DEFAULTS},
+            "score": {
+                "mode": mode,
+                "formula": "sqrt(p_dps * sqrt(p_ehp * p_min_hit)) + 2% * p_move",
+                "min_set_for_percentile": pb::MIN_SET,
+                "reference_half_points": {"dps": pb::REF_DPS, "ehp": pb::REF_EHP, "min_hit": pb::REF_MIN_HIT, "move_pct": pb::REF_MOVE, "clear": pb::REF_CLEAR},
+                "order": ordenar,
+                "both": "sqrt(score * clear_pct)",
+                "clear_formula": pb::CLEAR_FORMULA,
+            },
+            "ranking": results,
+            "errors": errors.iter().map(|(s, e)| json!({"source": s, "error": e})).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(());
+    }
+
+    println!("config: {}", pb::RESET_NOTE);
+    for p in &profiles {
+        println!("config {}: {} -- {}", p.name, p.describe(), p.label);
+    }
+    println!("config padrão do PoB mantido: {}", pb::KEPT_DEFAULTS.join("; "));
+    let n = results.len();
+    if mode == "percentil" {
+        println!("score ({mode} em {n} builds): sqrt(DPS% x sqrt(EHP% x golpe-mín%)) + 2% x mov%; 100 = melhor do conjunto");
+    } else {
+        println!(
+            "score (referência fixa, {n} build(s) < {}): 50 pts = DPS {} | EHP {} | golpe-mín {} | mov +{}%",
+            pb::MIN_SET,
+            num(pb::REF_DPS),
+            num(pb::REF_EHP),
+            num(pb::REF_MIN_HIT),
+            num(pb::REF_MOVE)
+        );
+    }
+    let primary = if profiles.iter().any(|p| p.name == "pinnacle") { "pinnacle" } else { "mapping" };
+    println!("perfil do score: {primary}; ordem: {ordenar}; {} (perfil mapping)", pb::CLEAR_FORMULA);
+    for b in &results {
+        let Some(m) = b.profiles.get(primary) else { continue };
+        let i = &b.info;
+        let asc = if i.ascend.is_empty() || i.ascend == "None" { String::new() } else { format!("/{}", i.ascend) };
+        let map = b.profiles.get("mapping").filter(|_| primary != "mapping").map(|x| format!(", mapa {}", num(x.dps))).unwrap_or_default();
+        let resmark = if m.res.elemental_capped { "" } else { "!" };
+        println!(
+            "{:>2}. {:>5.1} {} | {}{} nv{} {} | DPS {} (acerto {} dot {}{}) | clear {} | EHP {} golpe-mín {} | vida {} ES {} | res {}/{}/{}/{}{} | mov {:+}% | {}",
+            b.rank,
+            match order { pb::Order::Forca => b.score.value, pb::Order::Clear => b.score.clear_pct, pb::Order::Ambos => b.score.both },
+            b.label,
+            i.class,
+            asc,
+            i.level,
+            if i.skill.is_empty() { "sem skill" } else { &i.skill },
+            num(m.dps),
+            num(m.hit_dps),
+            num(m.dot_dps),
+            map,
+            b.clear.as_ref().map(|c| format!("{:.1} mapas/h (abate {:.0}%, alvos {:.1}, {:.2} usos/s)", c.value, c.one_shot * 100.0, c.coverage, c.uses_per_s)).unwrap_or_else(|| "-".into()),
+            num(m.ehp),
+            num(m.min_max_hit),
+            num(m.life),
+            num(m.energy_shield),
+            num(m.res.fire),
+            num(m.res.cold),
+            num(m.res.lightning),
+            num(m.res.chaos),
+            resmark,
+            m.move_pct.round() as i64,
+            if b.warnings.is_empty() { "ok".to_string() } else { format!("{} aviso(s)", b.warnings.len()) },
+        );
+    }
+    for b in results.iter().filter(|b| !b.warnings.is_empty()) {
+        println!("avisos {}: {}", b.label, b.warnings.join("; "));
+    }
+    for (s, e) in &errors {
+        eprintln!("falhou: {s}: {e}");
+    }
+    Ok(())
+}
+
+/// `exc build otimizar`: roda o otimizador neste processo (é longo; o daemon atende pedidos curtos).
+fn otimizar(p: &exc_pob::optimize::OptParams, json: bool) -> Result<()> {
+    let pob = open()?;
+    let quiet = json;
+    let r = exc_pob::optimize::optimize(&pob, p, &mut |line: &str| {
+        if !quiet {
+            eprintln!("{line}");
+        }
+    })?;
+    if json {
+        println!("{}", serde_json::to_string(&r)?);
+        return Ok(());
+    }
+    let b = &r.bench;
+    println!(
+        "{}/{} nv{} {} | {} avaliações (suportes {}, árvore {} em {} estados) | {:.1} ms/avaliação | {:.1}s{}",
+        p.class,
+        p.ascend,
+        p.level,
+        p.skill,
+        r.support_evals + r.tree_evals,
+        r.support_evals,
+        r.tree_evals,
+        r.tree_states,
+        r.eval_ms,
+        r.secs,
+        if r.capped { " | limite de avaliações atingido" } else { "" }
+    );
+    if !r.gear.is_empty() {
+        let g: Vec<String> = r.gear.iter().map(|(s, b)| format!("{s}={b}")).collect();
+        println!("equipamento-modelo (v1, mods T2-T3, res no máximo): {}", g.join(", "));
+    }
+    let sup: Vec<String> = r.supports.iter().map(|s| format!("{} ({}->{})", s.name, num(s.dps_before), num(s.dps_after))).collect();
+    println!("suportes: {}", if sup.is_empty() { "nenhum ganhou DPS".to_string() } else { sup.join(", ") });
+    println!(
+        "árvore: {} de {} pontos, ascendência {}/{}; {} pedaços",
+        r.points,
+        r.points_budget,
+        r.asc_points,
+        exc_pob::optimize::ASC_POINTS,
+        r.tree.len()
+    );
+    let notable: Vec<String> = r.tree.iter().filter(|s| s.kind != "Normal").map(|s| format!("{}(+{})", s.name, s.cost)).collect();
+    println!("notáveis/keystones: {}", notable.join(", "));
+    println!(
+        "DPS: início {} -> suportes {} -> final {} | EHP {} | vida {} ES {}",
+        num(r.start.dps),
+        num(r.after_supports.dps),
+        num(r.end.dps),
+        num(r.end.ehp),
+        num(r.end.life),
+        num(r.end.es)
+    );
+    if let Some(m) = b.primary() {
+        let c = b.clear.as_ref();
+        println!(
+            "bench: score {:.1} | DPS pinnacle {} | EHP {} golpe-mín {} | res {}/{}/{} | clear {}",
+            b.score.value,
+            num(m.dps),
+            num(m.ehp),
+            num(m.min_max_hit),
+            num(m.res.fire),
+            num(m.res.cold),
+            num(m.res.lightning),
+            c.map(|c| format!("{:.1} mapas/h (estimativa)", c.value)).unwrap_or_else(|| "-".into())
+        );
+    }
+    if !b.warnings.is_empty() {
+        println!("avisos: {}", b.warnings.join("; "));
+    }
+    println!("código PoB: {}", r.code);
+    Ok(())
 }

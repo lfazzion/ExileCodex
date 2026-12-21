@@ -150,7 +150,7 @@ fn dagger_plan_query() {
     assert_eq!(p.ignored, 1); // o implícito
     let q = &p.query["query"];
     assert_eq!(q["type"], "Skinning Knife");
-    assert_eq!(q["status"]["option"], "online");
+    assert_eq!(q["status"]["option"], "securable");
     assert_eq!(p.query["sort"]["price"], "asc");
     let f = q["stats"][0]["filters"].as_array().unwrap();
     assert_eq!(f.len(), 4);
