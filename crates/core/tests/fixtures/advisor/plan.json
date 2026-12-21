@@ -1,0 +1,5 @@
+{
+  "uniques": ["Coroa de Espinhos"],
+  "bases": [ {"base": "Faca de Esfolar", "min_ilvl": 20}, "Siege Helmet" ],
+  "currency_target_ex": 100
+}

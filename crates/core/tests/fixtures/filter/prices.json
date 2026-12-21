@@ -1,0 +1,12 @@
+{"league":"Test","fetched_at":1,"exalted_per_divine":300.0,"chaos_per_divine":25.0,"entries":[
+{"name":"Divine Orb","value":1.0,"category":"Currency"},
+{"name":"Mirror of Kalandra","value":300.0,"category":"Currency"},
+{"name":"Perfect Chaos Orb","value":0.01,"category":"Currency"},
+{"name":"Orb of Annulment","value":0.4,"category":"Currency"},
+{"name":"Exalted Orb","value":0.0033,"category":"Currency"},
+{"name":"Kalandra's Touch","value":0.001,"category":"UniqueAccessories","listings":18,"base":"Ring"},
+{"name":"Cheap Sapphire","value":0.0001,"category":"UniqueJewels","listings":10,"base":"Sapphire"},
+{"name":"Gem Of Doom","value":5.0,"category":"UniqueJewels","listings":10,"base":"Emerald"},
+{"name":"Big Axe","value":3.0,"category":"UniqueWeapons","listings":10,"base":"Newbase Axe"},
+{"name":"Felt Thing","value":0.1,"category":"UniqueArmours","listings":10,"base":"Felt Cap"}
+]}

@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use exc_core::economy::{PriceCache, default_cache_path};
 use exc_core::item::{self, Lang, Rarity};
 use exc_core::names::{NameMap, default_names_path};
+use exc_core::trade::{self, Rates, TradeOpts};
 
 /// Tradução de nomes muda só com patch do jogo: revalida a cada 7 dias.
 const NAMES_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
@@ -53,20 +54,35 @@ enum Cmd {
     Price {
         /// Arquivo com o texto do item (padrão: stdin)
         file: Option<PathBuf>,
+        /// Não consultar o trade2 para raros/mágicos/bases
+        #[arg(long)]
+        no_trade: bool,
     },
     /// Calcula e compara builds com o Path of Building
-    Build,
+    Build(cmd_build::Args),
     /// Gera o filtro de itens para a build e a liga atual
-    Filter,
+    Filter(cmd_filter::Args),
+    /// Busca e preço no site de trade (raros, bases, buscas da build)
+    Trade(cmd_trade::Args),
+    /// Conselheiro: o que vender/guardar e lista de compras da build
+    Advise(cmd_advise::Args),
 }
+
+mod cmd_advise;
+mod cmd_build;
+mod cmd_filter;
+mod cmd_trade;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cache_path = cli.cache.clone().unwrap_or_else(default_cache_path);
     match cli.cmd {
         Cmd::Sync { league } => sync(&cache_path, league.as_deref(), cli.json),
-        Cmd::Price { file } => price(&cache_path, file, cli.json),
-        Cmd::Build | Cmd::Filter => anyhow::bail!("ainda não implementado"),
+        Cmd::Price { file, no_trade } => price(&cache_path, file, no_trade, cli.json),
+        Cmd::Build(a) => cmd_build::run(a, cli.json),
+        Cmd::Filter(a) => cmd_filter::run(a, cli.json),
+        Cmd::Trade(a) => cmd_trade::run(a, cli.json),
+        Cmd::Advise(a) => cmd_advise::run(a, cli.json),
     }
 }
 
@@ -90,7 +106,7 @@ fn sync(path: &PathBuf, league: Option<&str>, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn price(path: &PathBuf, file: Option<PathBuf>, json: bool) -> Result<()> {
+fn price(path: &PathBuf, file: Option<PathBuf>, no_trade: bool, json: bool) -> Result<()> {
     let text = match file {
         Some(f) => std::fs::read_to_string(&f).with_context(|| format!("lendo {}", f.display()))?,
         None => {
@@ -146,6 +162,35 @@ fn price(path: &PathBuf, file: Option<PathBuf>, json: bool) -> Result<()> {
                 if stale {
                     println!("aviso: cache com mais de 1 h; rode `exc sync`");
                 }
+            }
+        }
+        None if !no_trade && matches!(it.rarity, Rarity::Rare | Rarity::Magic | Rarity::Normal) => {
+            // Raros, mágicos e bases: estimativa pelo trade2.
+            let opts = TradeOpts {
+                rates: Some(Rates {
+                    exalted_per_divine: cache.exalted_per_divine,
+                    chaos_per_divine: cache.chaos_per_divine,
+                    others: Default::default(),
+                }),
+                ..TradeOpts::default()
+            };
+            let est = trade::price_item_with(&it, names.as_ref(), &cache.league, &opts)?;
+            if json {
+                println!("{}", serde_json::to_string(&est)?);
+            } else {
+                let med = est.median_divine.map(|d| format!("{:.1} ex", cache.to_exalted(d))).unwrap_or("?".into());
+                let min = match (est.min_amount, &est.min_currency) {
+                    (Some(a), Some(c)) => format!("{a} {c}"),
+                    _ => "?".into(),
+                };
+                println!(
+                    "{name}: mín {min} | mediana {med} | {} anúncios | {}/{} mods{}",
+                    est.total,
+                    est.matched,
+                    est.matched + est.unmatched.len(),
+                    if est.relaxed > 0 { " | busca relaxada" } else { "" }
+                );
+                println!("{}", est.url);
             }
         }
         None => {

@@ -1,8 +1,10 @@
-//! Núcleo do ExileCodex: modelos de item, cache de economia, ponte com o
-//! Path of Building PoE2 e geração de filtro. Compartilhado pela CLI e pelo overlay.
+﻿//! Núcleo do ExileCodex: modelos de item, cache de economia, tradução de nomes,
+//! trade2 e geração de filtro. Compartilhado pela CLI e pelo overlay.
+//! O Path of Building headless fica no crate `exc-pob`.
 
+pub mod advisor;
 pub mod economy;
 pub mod filter;
 pub mod item;
 pub mod names;
-pub mod pob;
+pub mod trade;

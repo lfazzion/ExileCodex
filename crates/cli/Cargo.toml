@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "exc-cli"
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 exc-core.workspace = true
+exc-pob.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true

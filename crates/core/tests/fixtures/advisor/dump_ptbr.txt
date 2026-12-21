@@ -1,0 +1,144 @@
+Classe do Item: Moedas Empilháveis
+Raridade: Moeda
+Orbe Exaltado
+--------
+Tamanho da Pilha: 4/20
+--------
+Aprimora um item raro com um novo modificador aleatório
+--------
+Clique com o botão direito neste item, depois com o esquerdo em um item raro para aplicar. Os itens raros podem ter até seis modificadores aleatórios.
+Shift + clique para desempilhar.
+
+Classe do Item: Elmos
+Raridade: Único
+Coroa de Espinhos
+Coroa de Galhos
+--------
+Escudo de Energia: 119 (augmented)
+--------
+Nível do Item: 21
+--------
+{ Modificador Único — Escudo de Energia }
++100(100-150) de escudo de energia máximo
+{ Modificador Único }
+Perde 5 de vida ao usar uma habilidade
+{ Modificador Único — Dano, Físico }
+4(3-5) a 9(6-10) de dano de espinhos físico
+{ Modificador Único — Dano, Conjurador }
+Sintonia com a Dor — Valor não escalável
+--------
+Erga com leveza, porte devagar.
+Os espinhos têm pontas para dentro e para fora.
+
+Classe do Item: Adagas
+Raridade: Raro
+Bisturi Temporal
+Faca de Esfolar
+--------
+Dano Físico: 12-32 (augmented)
+Dano Elétrico: 1-18 (lightning)
+Chance de Golpe Crítico: 14.00%
+Ataques por Segundo: 1.70
+--------
+Requer: Nível 16, 21 Des, 16 Int
+--------
+Nível do Item: 23
+--------
+{ Modificador Implícito — Vida }
+Ganha 10(8-12) de vida por inimigo morto
+--------
+{ Modificador de Prefixo "Infusão"(Nível: 5) — Dano, Elemental, Fogo, Frio, Eletricidade }
+Dano elemental com ataques aumentado em 49(36-52)%
+{ Modificador de Prefixo "Serrilhado"(Nível: 7) — Dano, Físico, Ataque }
+Dano físico aumentado em 52(50-64)%
+{ Modificador de Prefixo "Zumbidor"(Nível: 9) — Dano, Elemental, Eletricidade, Ataque }
+Adiciona de 1 a 18(13-19) de dano elétrico
+{ Modificador de Sufixo "do Brigão"(Nível: 5) }
+Causa acúmulo de atordoamento aumentado em 37(31-40)%
+
+Classe do Item: Frascos de Vida
+Raridade: Mágico
+Frasco de Vida Gigante Puro do Praticante
+--------
+Recupera 340 de Vida em 2,70 (augmented) Segundos
+Consome 8 (augmented) de 75 Cargas ao usar
+75 Carga(s) no Momento
+--------
+Requer: Nível 23
+--------
+Nível do Item: 24
+--------
+{ Modificador de Prefixo "Puro"(Nível: 5) }
+Velocidade de recuperação aumentada em 49(46-50)%
+{ Modificador de Sufixo "do Praticante"(Nível: 5) }
+Cargas por uso reduzidas em 20(20-18)%
+--------
+Clique com o botão direito para beber. Só pode armazenar cargas enquanto estiver no cinto. Recarrega em poços ou ao matar monstros.
+
+Classe do Item: Patuás
+Raridade: Mágico
+Patuá de Prata Herbal da Continuidade
+--------
+Qualidade: +8% (augmented)
+Dura 3,20 (augmented) Segundos
+Consome 20 de 40 Cargas ao usar
+40 Carga(s) no Momento
+Sua velocidade não é afetada por desacelerações
+--------
+Requer: Nível 10
+--------
+Nível do Item: 22
+--------
+{ Modificador Implícito }
+Usado quando você é desacelerado
+--------
+{ Modificador de Prefixo "Herbal"(Nível: 8) — Patuá, Vida }
+Recupera 9(8-12) de vida quando usado
+{ Modificador de Sufixo "da Continuidade"(Nível: 5) }
+Cargas recebidas aumentadas em 33(31-38)%
+--------
+Usado automaticamente quando a condição é atendida. Só pode armazenar cargas enquanto estiver no cinto. Recarrega em poços ou ao matar monstros.
+
+Classe do Item: Gemas de Habilidade
+Raridade: Gema
+Lâmina da Noite
+--------
+Ataque, Ativação, Corpo a Corpo, Golpe, Área, Duração, Vestígio
+Nível: 3
+Custo: 8 de Mana
+Velocidade de Ataque: 80% de base
+Dano de Ataque: 67%
+--------
+Requer: Nível 6, 9 Des, 9 Int
+Requer: Adaga
+--------
+Encaixes: G G
+--------
+Você trespassa com sua adaga, ativando Aperto da Escuridão ao atingir os inimigos. Ao emboscar, você avança em direção ao alvo e atinge todos os inimigos em uma ampla área de alcance.
+--------
+Lâmina da Noite
+--------
+Golpes Normais
+--------
++0.5 m para o alcance do golpe corpo a corpo
+ㅤ+30% de velocidade de ataque ao empunhar duas armas
+--------
+Emboscada
+--------
+ㅤ+40% de velocidade de ataque
++0.5 m para o alcance do golpe corpo a corpo
+Ao usar duas armas, ambas as armas atingem separadamente com
+-35% de dano
+--------
+Aperto da Escuridão
+--------
+Dano de Ataque: 30%
+--------
+Inflige a penalidade Envolver em Trevas. Alvos envoltos em trevas também explodem se forem mortos, imobilizados ou se a penalidade for consumida. A explosão causa dano de ataque e deixa para trás um vestígio que concede 3 de Trevas ao ser coletado.
+--------
+Vestígios duram 12 segundos
+Raio da explosão: 1.8 metros
+Envolver em Trevas dura 6 s
+--------
+Habilidades podem ser gerenciadas no Painel de Habilidades.
+

@@ -1,0 +1,14 @@
+[package]
+name = "exc-pob"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+mlua = { version = "0.12", features = ["luajit", "vendored", "serialize"] }
+# deflate/inflate zlib em Rust puro: o PoB precisa de Inflate/Deflate e o código de build é base64url+zlib.
+miniz_oxide = "0.9"
