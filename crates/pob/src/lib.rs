@@ -7,7 +7,9 @@ use anyhow::{Context, Result, anyhow};
 use mlua::{Lua, LuaSerdeExt, StdLib};
 
 pub mod codec;
+pub mod daemon;
 pub mod install;
+pub mod service;
 
 const BOOT: &str = include_str!("../lua/boot.lua");
 const HELPERS: &str = include_str!("../lua/exc.lua");
@@ -49,6 +51,16 @@ impl Pob {
         lua.load(BOOT).set_name("=boot").exec().l()?;
         lua.load(HELPERS).set_name("=exc").exec().l()?;
         Ok(Pob { lua, dir })
+    }
+
+    pub fn used_memory(&self) -> usize {
+        self.lua.used_memory()
+    }
+
+    /// Coleta de lixo completa do Lua (o daemon faz isso enquanto espera, para a memória não inflar).
+    pub fn gc(&self) {
+        let _ = self.lua.gc_collect();
+        let _ = self.lua.gc_collect();
     }
 
     /// Executa Lua arbitrário no estado do PoB (depuração).
@@ -127,7 +139,7 @@ pub struct SkillGroup {
 }
 
 /// Linha da barra lateral do PoB: nome interno, rótulo e valor.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct DisplayStat {
     pub stat: String,
     pub label: String,
@@ -192,13 +204,11 @@ impl Pob {
         Ok(())
     }
 
-    /// Carrega código, XML, arquivo (.xml ou com o código) ou `new:Classe[/Ascendência][ível]` (build vazia).
+    /// Carrega código, XML, arquivo (.xml ou com o código) ou `new:Classe[/Ascendência][@nível]` (build vazia).
     pub fn load_auto(&self, arg: &str) -> Result<()> {
         let t = arg.trim();
-        if let Some(spec) = t.strip_prefix("new:") {
-            let (cls, lvl) = spec.split_once('@').unwrap_or((spec, "1"));
-            let (cls, asc) = cls.split_once('/').unwrap_or((cls, ""));
-            return self.new_build(cls.trim(), asc.trim(), lvl.trim().parse().context("nível inválido em new:")?);
+        if t.starts_with("new:") {
+            return self.load_text(t);
         }
         let text;
         let t = if !t.contains('\n') && !t.starts_with('<') && Path::new(t).is_file() {
@@ -207,6 +217,17 @@ impl Pob {
         } else {
             t
         };
+        self.load_text(t)
+    }
+
+    /// Como `load_auto`, mas nunca trata o texto como caminho de arquivo (o daemon tem outro diretório atual).
+    pub fn load_text(&self, arg: &str) -> Result<()> {
+        let t = arg.trim();
+        if let Some(spec) = t.strip_prefix("new:") {
+            let (cls, lvl) = spec.split_once('@').unwrap_or((spec, "1"));
+            let (cls, asc) = cls.split_once('/').unwrap_or((cls, ""));
+            return self.new_build(cls.trim(), asc.trim(), lvl.trim().parse().context("nível inválido em new:")?);
+        }
         if t.starts_with('<') { self.load_build_xml(t) } else { self.load_build_code(t) }
     }
 
@@ -288,5 +309,35 @@ impl Pob {
     /// Define o grupo de gemas (1-based) e, opcionalmente, a habilidade ativa dentro dele (1-based).
     pub fn set_main_skill(&self, group: u32, skill: Option<u32>) -> Result<()> {
         self.call("set_main_skill", (group, skill))
+    }
+}
+
+impl Pob {
+    /// Guarda a build carregada sob `key` (o PoB tem um só objeto de build; os campos ficam de reserva).
+    pub fn stash_save(&self, key: u64) -> Result<()> {
+        self.call("stash_save", key.to_string())
+    }
+
+    /// Recoloca a build guardada. `false` = não havia.
+    pub fn stash_restore(&self, key: u64) -> Result<bool> {
+        self.call("stash_restore", key.to_string())
+    }
+
+    pub fn stash_drop(&self, key: u64) -> Result<()> {
+        self.call("stash_drop", key.to_string())
+    }
+}
+
+/// Retrato da build calculada: tudo que `calc`, `diff` e `whatif` mostram.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct Snap {
+    pub info: Info,
+    pub display: Vec<DisplayStat>,
+    pub raw: std::collections::BTreeMap<String, f64>,
+}
+
+impl Snap {
+    pub fn take(pob: &Pob) -> Result<Snap> {
+        Ok(Snap { info: pob.info()?, display: pob.display_stats()?, raw: pob.stats()? })
     }
 }

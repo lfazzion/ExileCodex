@@ -21,7 +21,7 @@ Binários em `target\release\`: `exc.exe` (CLI) e `exc-overlay.exe` (overlay).
 | `exc build setup` | Baixa os scripts do Path of Building PoE2 (~35 MB) |
 | `exc build calc\|diff\|whatif\|rank\|tree search\|export` | Cálculo e comparação de builds |
 
-`--json` em qualquer comando dá saída estruturada.
+`--json` em qualquer comando dá saída estruturada. Os comandos `exc build` usam um processo do Path of Building mantido aberto em segundo plano (~50–170 ms por chamada depois da primeira); `exc build stop` o encerra. `--item` aceita itens copiados do cliente em português.
 
 **Overlay:** rode `exc-overlay.exe`, passe o mouse sobre um item no jogo e aperte **Ctrl+D**. Ctrl+Shift+Q fecha. Ele só lê o texto que o próprio jogo copia (Ctrl+Alt+C); não lê a memória do jogo nem automatiza nada.
 

@@ -295,3 +295,27 @@ function exc.rank(ids, keys)
 	recalc()
 	return res
 end
+
+-- Guarda e restaura builds carregadas (campos do objeto `build`, que o PoB reinicia a cada carga).
+-- Serve ao daemon: alternar entre builds já calculadas sem recarregar.
+exc.stash = {}
+
+function exc.stash_save(key)
+	local t = {}
+	for k, v in pairs(build) do t[k] = v end
+	exc.stash[key] = t
+end
+
+function exc.stash_restore(key)
+	local t = exc.stash[key]
+	if not t then return false end
+	if GlobalCache and GlobalCache.cachedData then wipeGlobalCache() end
+	for k in pairs(build) do build[k] = nil end
+	for k, v in pairs(t) do build[k] = v end
+	exc.stash[key] = nil
+	return true
+end
+
+function exc.stash_drop(key)
+	exc.stash[key] = nil
+end

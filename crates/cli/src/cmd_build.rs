@@ -5,11 +5,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use exc_pob::{Pob, install};
-use serde_json::json;
+use exc_pob::service::{Req, Service, WhatifReq};
+use exc_pob::{Pob, daemon, install};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Não usa o daemon do PoB: abre o PoB neste processo (2 a 4 s por chamada)
+    #[arg(long, global = true)]
+    no_daemon: bool,
     #[command(subcommand)]
     cmd: Sub,
 }
@@ -95,6 +100,15 @@ enum Sub {
         #[arg(long)]
         xml: bool,
     },
+    /// Roda o daemon do PoB neste terminal (normalmente ele é iniciado sozinho, em segundo plano)
+    Serve {
+        #[arg(long, hide = true)]
+        stamp: Option<String>,
+    },
+    /// Encerra o daemon do PoB
+    Stop,
+    /// Mostra se o daemon do PoB está rodando
+    Status,
     /// Executa Lua no PoB (depuração)
     #[command(hide = true)]
     Lua { code: String, build: Option<String> },
@@ -118,19 +132,46 @@ enum TreeSub {
 }
 
 pub fn run(a: Args, json: bool) -> Result<()> {
+    let eng = Engine::new(a.no_daemon);
     match a.cmd {
-        Sub::Setup { tag, latest } => setup(tag, latest, json),
+        Sub::Setup { tag, latest } => {
+            // O daemon segura os arquivos do PoB antigo: sai antes de trocar.
+            let _ = daemon::stop();
+            setup(tag, latest, json)
+        }
+        Sub::Serve { stamp } => {
+            let dir = install::installed_dir().context("PoB não instalado; rode `exc build setup`")?;
+            daemon::serve(stamp, &dir)
+        }
+        Sub::Stop => {
+            let was = daemon::stop()?;
+            if json {
+                println!("{}", json!({"stopped": was}));
+            } else {
+                println!("{}", if was { "daemon encerrado" } else { "daemon não estava rodando" });
+            }
+            Ok(())
+        }
+        Sub::Status => {
+            let st = daemon::status()?;
+            if json {
+                println!("{}", json!({"running": st.is_some(), "daemon": st}));
+            } else if let Some(s) = st {
+                println!("daemon rodando: pid {}, ligado há {}s", s["pid"], s["up_secs"]);
+            } else {
+                println!("daemon parado");
+            }
+            Ok(())
+        }
         Sub::Calc { build, all } => {
             let text = input(&build)?;
-            let pob = open()?;
             let t = std::time::Instant::now();
-            pob.load_auto(&text)?;
+            let snap = eng.snaps(vec![text])?.remove(0);
             if timing() {
-                eprintln!("[tempo] carregar build: {:.2?}", t.elapsed());
+                eprintln!("[tempo] carregar e calcular: {:.2?}", t.elapsed());
             }
-            let snap = Snap::take(&pob)?;
             if json {
-                println!("{}", snap.to_json(&pob)?);
+                println!("{}", snap.to_json()?);
             } else if all {
                 println!("{}", snap.head());
                 for d in &snap.display {
@@ -143,12 +184,10 @@ pub fn run(a: Args, json: bool) -> Result<()> {
             Ok(())
         }
         Sub::Diff { a, b } => {
-            let (ta, tb) = (input(&a)?, input(&b)?);
-            let pob = open()?;
-            pob.load_auto(&ta)?;
-            let sa = Snap::take(&pob)?;
-            pob.load_auto(&tb)?;
-            let sb = Snap::take(&pob)?;
+            let texts = vec![input(&a)?, input(&b)?];
+            let mut s = eng.snaps(texts)?;
+            let sb = s.pop().context("resposta incompleta")?;
+            let sa = s.pop().context("resposta incompleta")?;
             print_diff(&sa, &sb, json)
         }
         Sub::Whatif { build, add_node, remove_node, item, remove_item, gems, gem_level, remove_skill, skill } => {
@@ -157,53 +196,22 @@ pub fn run(a: Args, json: bool) -> Result<()> {
             for it in &item {
                 let (slot, file) = it.split_once('=').with_context(|| format!("--item espera SLOT=arquivo, recebi '{it}'"))?;
                 let body = std::fs::read_to_string(file).with_context(|| format!("lendo {file}"))?;
-                items.push((slot.trim().to_string(), body));
+                items.push((slot.trim().to_string(), to_english_item(&body, slot.trim())?));
             }
             let skill = skill.map(|s| parse_skill(&s)).transpose()?;
-            let pob = open()?;
-            pob.load_auto(&text)?;
-            let before = Snap::take(&pob)?;
-            let mut notes = Vec::new();
-            if !remove_node.is_empty() {
-                notes.push(format!("-{} nós", pob.deallocate_nodes(&remove_node)?));
-            }
-            if !add_node.is_empty() {
-                notes.push(format!("+{} nós", pob.allocate_nodes(&add_node)?));
-            }
-            for slot in &remove_item {
-                pob.unequip(slot)?;
-                notes.push(format!("{slot} vazio"));
-            }
-            for (slot, body) in &items {
-                let name = pob.equip_item(slot, body)?;
-                notes.push(format!("{slot}: {name}"));
-            }
-            for g in &remove_skill {
-                pob.remove_skill(*g)?;
-                notes.push(format!("-grupo {g}"));
-            }
-            if let Some(g) = &gems {
-                let list: Vec<String> = g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                let idx = pob.add_skill(&list, gem_level)?;
-                notes.push(format!("grupo {idx}: {}", list.join(" + ")));
-            }
-            if let Some((g, s)) = skill {
-                pob.set_main_skill(g, s)?;
-                notes.push(format!("skill {g}{}", s.map(|s| format!(".{s}")).unwrap_or_default()));
-            }
-            let after = Snap::take(&pob)?;
+            let gems = gems.map(|g| g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+            let req = Req::Whatif(WhatifReq { build: text, add_node, remove_node, items, remove_item, gems, gem_level, remove_skill, skill });
+            let r: WhatifOut = eng.ask(&req)?;
             if !json {
-                println!("mudanças: {}", notes.join(", "));
+                println!("mudanças: {}", r.notes.join(", "));
             }
-            print_diff(&before, &after, json)
+            print_diff(&Snap::from(r.before), &Snap::from(r.after), json)
         }
-        Sub::Rank { build, search, nodes, limit, by, n } => rank(build, search, nodes, limit, by, n, json),
+        Sub::Rank { build, search, nodes, limit, by, n } => rank(&eng, build, search, nodes, limit, by, n, json),
         Sub::Skills { build } => {
             let text = input(&build)?;
-            let pob = open()?;
-            pob.load_auto(&text)?;
-            let info = pob.info()?;
-            let groups = pob.skills()?;
+            let r: SkillsOut = eng.ask(&Req::Skills { build: text })?;
+            let (info, groups) = (r.info, r.groups);
             if json {
                 println!("{}", json!({ "main_group": info.group, "groups": groups }));
             } else {
@@ -216,13 +224,11 @@ pub fn run(a: Args, json: bool) -> Result<()> {
             Ok(())
         }
         Sub::Tree { cmd: TreeSub::Search { text, n, build, class } } => {
-            let src = build.map(|b| input(&b)).transpose()?;
-            let pob = open()?;
-            match src {
-                Some(t) => pob.load_auto(&t)?,
-                None => pob.new_build(&class, "", 1)?,
-            }
-            let hits = pob.tree_search(&text, n)?;
+            let src = match build {
+                Some(b) => input(&b)?,
+                None => format!("new:{}@1", class.trim()),
+            };
+            let hits: Vec<exc_pob::NodeHit> = eng.ask(&Req::TreeSearch { build: src, text: text.clone(), n })?;
             if json {
                 println!("{}", serde_json::to_string(&hits)?);
             } else if hits.is_empty() {
@@ -238,9 +244,8 @@ pub fn run(a: Args, json: bool) -> Result<()> {
         }
         Sub::Export { build, xml } => {
             let text = input(&build)?;
-            let pob = open()?;
-            pob.load_auto(&text)?;
-            println!("{}", if xml { pob.export_xml()? } else { pob.export_code()? });
+            let s: String = eng.ask(&Req::Export { build: text, xml })?;
+            println!("{s}");
             Ok(())
         }
         Sub::Lua { code, build } => {
@@ -253,6 +258,106 @@ pub fn run(a: Args, json: bool) -> Result<()> {
             Ok(())
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct WhatifOut {
+    before: exc_pob::Snap,
+    after: exc_pob::Snap,
+    notes: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SkillsOut {
+    info: exc_pob::Info,
+    groups: Vec<exc_pob::SkillGroup>,
+}
+
+#[derive(serde::Deserialize)]
+struct RankOut {
+    base: BTreeMap<String, f64>,
+    rows: Vec<exc_pob::RankRow>,
+}
+
+/// Executa os pedidos no daemon (iniciado sob demanda) ou, se não der, neste processo.
+struct Engine {
+    use_daemon: bool,
+    local: std::cell::RefCell<Option<Service>>,
+}
+
+impl Engine {
+    fn new(no_daemon: bool) -> Engine {
+        let off = no_daemon || std::env::var_os("EXC_NO_DAEMON").is_some();
+        Engine { use_daemon: !off, local: std::cell::RefCell::new(None) }
+    }
+
+    fn call(&self, req: &Req) -> Result<Value> {
+        if self.use_daemon {
+            let t = std::time::Instant::now();
+            match daemon::call(req, true) {
+                Ok(v) => {
+                    if timing() {
+                        eprintln!("[tempo] daemon: {:.2?}", t.elapsed());
+                    }
+                    return Ok(v);
+                }
+                // O daemon atendeu e o pedido falhou: o modo em processo daria o mesmo erro.
+                Err(daemon::CallError::Remote(e)) => return Err(e),
+                // Falha de pipe, versão ou início: cai para o modo em processo.
+                Err(e) => {
+                    if timing() {
+                        eprintln!("[tempo] daemon falhou ({e}); usando modo em processo");
+                    }
+                }
+            }
+        }
+        let mut local = self.local.borrow_mut();
+        if local.is_none() {
+            let dir = install::installed_dir().context("PoB não instalado; rode `exc build setup`")?;
+            let t = std::time::Instant::now();
+            *local = Some(Service::open(&dir)?);
+            if timing() {
+                eprintln!("[tempo] abrir PoB: {:.2?}", t.elapsed());
+            }
+        }
+        local.as_mut().expect("aberto acima").handle(req)
+    }
+
+    fn ask<T: DeserializeOwned>(&self, req: &Req) -> Result<T> {
+        Ok(serde_json::from_value(self.call(req)?).context("resposta inesperada")?)
+    }
+
+    fn snaps(&self, builds: Vec<String>) -> Result<Vec<Snap>> {
+        let v: Vec<exc_pob::Snap> = self.ask(&Req::Snap { builds })?;
+        Ok(v.into_iter().map(Snap::from).collect())
+    }
+}
+
+/// Item em pt-BR vira texto do PoB em inglês (o daemon só recebe inglês); inglês passa direto.
+fn to_english_item(body: &str, slot: &str) -> Result<String> {
+    use exc_core::item::{self, Lang};
+    use exc_core::names::{NameMap, default_names_path};
+    use exc_core::trade::StatDb;
+    let parsed = match item::parse(body) {
+        Ok(it) if it.lang != Lang::En => it,
+        _ => return Ok(body.to_string()),
+    };
+    let path = default_names_path("pt");
+    let max_age = 7 * 24 * 3600;
+    let names = match NameMap::load(&path) {
+        Ok(m) if exc_core::economy::now_secs().saturating_sub(m.fetched_at) < max_age => m,
+        _ => {
+            let m = NameMap::build("pt")?;
+            m.save(&path)?;
+            m
+        }
+    };
+    let (pt, en) = (StatDb::load_or_fetch("pt")?, StatDb::load_or_fetch("en")?);
+    let (text, missing) = exc_core::pob_item::to_pob_text(&parsed, &names, &pt, &en)?;
+    if !missing.is_empty() {
+        eprintln!("aviso: {slot}: {} linha(s) sem tradução, omitidas: {}", missing.len(), missing.join(" | "));
+    }
+    Ok(text)
 }
 
 fn parse_skill(s: &str) -> Result<(u32, Option<u32>)> {
@@ -325,8 +430,8 @@ struct Snap {
 }
 
 impl Snap {
-    fn take(pob: &Pob) -> Result<Snap> {
-        Ok(Snap { info: pob.info()?, display: pob.display_stats()?, raw: pob.stats()? })
+    fn from_parts(s: exc_pob::Snap) -> Snap {
+        Snap { info: s.info, display: s.display, raw: s.raw }
     }
 
     fn g(&self, k: &str) -> f64 {
@@ -367,10 +472,15 @@ impl Snap {
         s
     }
 
-    fn to_json(&self, pob: &Pob) -> Result<String> {
-        let _ = pob;
+    fn to_json(&self) -> Result<String> {
         let disp: Vec<_> = self.display.iter().map(|d| json!({"stat": d.stat, "label": d.label, "value": d.value})).collect();
         Ok(serde_json::to_string(&json!({"info": self.info, "display": disp, "stats": self.raw}))?)
+    }
+}
+
+impl From<exc_pob::Snap> for Snap {
+    fn from(s: exc_pob::Snap) -> Snap {
+        Snap::from_parts(s)
     }
 }
 
@@ -429,13 +539,12 @@ fn num(v: f64) -> String {
     if s.contains('.') && !s.ends_with(['m', 'k']) { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
 }
 
-fn rank(build: String, search: Option<String>, mut nodes: Vec<u32>, limit: usize, by: String, n: usize, json: bool) -> Result<()> {
+fn rank(eng: &Engine, build: String, search: Option<String>, mut nodes: Vec<u32>, limit: usize, by: String, n: usize, json: bool) -> Result<()> {
     let text = input(&build)?;
-    let pob = open()?;
-    pob.load_auto(&text)?;
     let mut names: BTreeMap<u32, String> = BTreeMap::new();
     if let Some(q) = &search {
-        for h in pob.tree_search(q, limit * 4)? {
+        let hits: Vec<exc_pob::NodeHit> = eng.ask(&Req::TreeSearch { build: text.clone(), text: q.clone(), n: limit * 4 })?;
+        for h in hits {
             if !h.alloc && h.dist >= 0 && h.kind != "ClassStart" {
                 names.insert(h.id, format!("{}: {}", h.name, h.stats));
                 if !nodes.contains(&h.id) {
@@ -453,9 +562,8 @@ fn rank(build: String, search: Option<String>, mut nodes: Vec<u32>, limit: usize
     if !keys.contains(&by.as_str()) {
         keys.push(&by);
     }
-    let base = pob.stats()?;
+    let RankOut { base, mut rows } = eng.ask(&Req::RankNodes { build: text, ids: nodes, keys: keys.iter().map(|k| k.to_string()).collect() })?;
     let b = |k: &str| base.get(k).copied().unwrap_or(0.0);
-    let mut rows = pob.rank_nodes(&nodes, &keys)?;
     let gain = |r: &exc_pob::RankRow| (r.stats.get(&by).copied().unwrap_or(0.0) - b(&by)) / r.cost.max(1) as f64;
     rows.sort_by(|x, y| gain(y).total_cmp(&gain(x)));
     rows.truncate(n);

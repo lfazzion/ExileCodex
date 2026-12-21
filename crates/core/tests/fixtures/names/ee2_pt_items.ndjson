@@ -6,3 +6,4 @@
 {"name": "Gema de Habilidade Bruta (Nível 1)", "refName": "Uncut Skill Gem (Level 1)", "namespace": "ITEM", "tags": [], "tradeTag": "uncut-skill-gem-1", "craftable": {"category": "UncutSkillGem"}, "w": 1, "h": 1}
 {"name": "Coroa de Espinhos", "refName": "Crown of Thorns", "namespace": "UNIQUE", "unique": {"base": "Twig Circlet"}, "tags": ["int_armour", "ezomyte_basetype"], "w": 2, "h": 2}
 {"name": "Coroa de Espinhos", "refName": "Crown of Thorns", "namespace": "UNIQUE", "unique": {"base": "Runemastered Twig Circlet"}, "tags": ["int_armour", "ezomyte_basetype", "runeforged"], "w": 2, "h": 2}
+{"name": "Frasco de Vida Gigante", "refName": "Giant Life Flask", "namespace": "ITEM", "tags": [], "craftable": {"category": "Flask"}, "w": 1, "h": 2}

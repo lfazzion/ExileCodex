@@ -203,6 +203,8 @@ pub struct StatDb {
     pub fetched_at: u64,
     /// chave -> [(sufixo "stat_N", máscara de tipos disponíveis)]
     map: HashMap<Box<str>, Vec<(Box<str>, u8)>>,
+    /// sufixo "stat_N" -> texto original do modelo (para traduzir id -> texto).
+    texts: HashMap<Box<str>, Box<str>>,
 }
 
 #[derive(Deserialize)]
@@ -226,6 +228,9 @@ struct StatsDisk {
     fetched_at: u64,
     /// (chave, sufixo, máscara)
     entries: Vec<(String, String, u8)>,
+    /// (sufixo, texto original); ausente em caches antigos.
+    #[serde(default)]
+    texts: Vec<(String, String)>,
 }
 
 pub fn now_secs() -> u64 {
@@ -250,6 +255,7 @@ impl StatDb {
         let r: StatsResp = serde_json::from_str(json).context("data/stats inválido")?;
         let dec_comma = lang == "pt";
         let mut map: HashMap<Box<str>, Vec<(Box<str>, u8)>> = HashMap::with_capacity(6000);
+        let mut texts: HashMap<Box<str>, Box<str>> = HashMap::with_capacity(6000);
         for g in &r.result {
             for e in &g.entries {
                 let Some(text) = e.text.as_deref() else { continue };
@@ -259,6 +265,7 @@ impl StatDb {
                     continue; // mods de várias linhas chegam separados no Ctrl+C
                 }
                 let key = normalize(text, true, dec_comma).key;
+                texts.entry(suffix.into()).or_insert_with(|| text.into());
                 let slots = map.entry(key.into_boxed_str()).or_default();
                 match slots.iter_mut().find(|(s, _)| &**s == suffix) {
                     Some((_, m)) => *m |= bit,
@@ -269,7 +276,13 @@ impl StatDb {
         if map.is_empty() {
             bail!("data/stats sem entradas utilizáveis");
         }
-        Ok(StatDb { lang: lang.to_string(), fetched_at: now_secs(), map })
+        Ok(StatDb { lang: lang.to_string(), fetched_at: now_secs(), map, texts })
+    }
+
+    /// Texto original (com `#`) de um stat, pelo id completo (`explicit.stat_N`) ou sufixo (`stat_N`).
+    pub fn template(&self, id: &str) -> Option<&str> {
+        let suffix = id.split_once('.').map_or(id, |(_, s)| s);
+        self.texts.get(suffix).map(|t| &**t)
     }
 
     pub fn len(&self) -> usize {
@@ -343,8 +356,11 @@ impl StatDb {
             lang: &'a str,
             fetched_at: u64,
             entries: Vec<(&'a str, &'a str, u8)>,
+            texts: Vec<(&'a str, &'a str)>,
         }
-        let d = Ref { v: 1, lang: &self.lang, fetched_at: self.fetched_at, entries };
+        let mut texts: Vec<(&str, &str)> = self.texts.iter().map(|(k, v)| (&**k, &**v)).collect();
+        texts.sort();
+        let d = Ref { v: 1, lang: &self.lang, fetched_at: self.fetched_at, entries, texts };
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec(&d)?)?;
         std::fs::rename(&tmp, path)?;
@@ -361,14 +377,17 @@ impl StatDb {
         for (k, s, m) in d.entries {
             map.entry(k.into_boxed_str()).or_default().push((s.into_boxed_str(), m));
         }
-        Ok(StatDb { lang: d.lang, fetched_at: d.fetched_at, map })
+        let texts = d.texts.into_iter().map(|(s, t)| (s.into_boxed_str(), t.into_boxed_str())).collect();
+        Ok(StatDb { lang: d.lang, fetched_at: d.fetched_at, map, texts })
     }
 
     /// Cache semanal em disco; baixa se ausente ou velho (e mantém o velho se a rede falhar).
     pub fn load_or_fetch(lang: &str) -> Result<StatDb> {
         let path = default_stats_path(lang);
         let cached = StatDb::load(&path).ok();
-        if cached.as_ref().is_some_and(|c| now_secs().saturating_sub(c.fetched_at) < STATS_MAX_AGE_SECS) {
+        // Cache do formato antigo (sem textos de modelo) conta como ausente: rebaixa sozinho.
+        let fresh = cached.as_ref().is_some_and(|c| !c.texts.is_empty() && now_secs().saturating_sub(c.fetched_at) < STATS_MAX_AGE_SECS);
+        if fresh {
             return cached.ok_or_else(|| anyhow::anyhow!("cache"));
         }
         match Self::fetch(lang) {

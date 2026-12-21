@@ -7,4 +7,5 @@ pub mod economy;
 pub mod filter;
 pub mod item;
 pub mod names;
+pub mod pob_item;
 pub mod trade;
