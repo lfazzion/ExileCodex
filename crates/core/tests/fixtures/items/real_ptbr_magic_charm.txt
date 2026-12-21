@@ -1,0 +1,23 @@
+Classe do Item: Patuás
+Raridade: Mágico
+Patuá de Prata Herbal da Continuidade
+--------
+Qualidade: +8% (augmented)
+Dura 3,20 (augmented) Segundos
+Consome 20 de 40 Cargas ao usar
+40 Carga(s) no Momento
+Sua velocidade não é afetada por desacelerações
+--------
+Requer: Nível 10
+--------
+Nível do Item: 22
+--------
+{ Modificador Implícito }
+Usado quando você é desacelerado
+--------
+{ Modificador de Prefixo "Herbal"(Nível: 8) — Patuá, Vida }
+Recupera 9(8-12) de vida quando usado
+{ Modificador de Sufixo "da Continuidade"(Nível: 5) }
+Cargas recebidas aumentadas em 33(31-38)%
+--------
+Usado automaticamente quando a condição é atendida. Só pode armazenar cargas enquanto estiver no cinto. Recarrega em poços ou ao matar monstros.

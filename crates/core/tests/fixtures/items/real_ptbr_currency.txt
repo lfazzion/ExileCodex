@@ -1,0 +1,10 @@
+Classe do Item: Moedas Empilháveis
+Raridade: Moeda
+Orbe Exaltado
+--------
+Tamanho da Pilha: 4/20
+--------
+Aprimora um item raro com um novo modificador aleatório
+--------
+Clique com o botão direito neste item, depois com o esquerdo em um item raro para aplicar. Os itens raros podem ter até seis modificadores aleatórios.
+Shift + clique para desempilhar.

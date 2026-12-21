@@ -1,0 +1,11 @@
+Item Class: Boots
+Rarity: Magic
+Sturdy Leather Boots of the Fox
+--------
+Requirements:
+Level: 30
+Dex: 50
+--------
+Item Level: 33
+--------
+20% increased Movement Speed

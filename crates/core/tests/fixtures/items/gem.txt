@@ -1,0 +1,11 @@
+Item Class: Skill Gems
+Rarity: Gem
+Fireball
+--------
+Fire, Projectile, AoE
+Level: 20 (Max)
+Quality: +20% (augmented)
+--------
+Requires: Level 70, 100 Int
+--------
+Launches a ball of fire.

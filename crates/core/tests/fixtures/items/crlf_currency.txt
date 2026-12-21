@@ -1,0 +1,7 @@
+Item Class: Stackable Currency
+Rarity: Currency
+Divine Orb  
+--------
+Stack Size: 1,234/5,000
+--------
+Unknown future section

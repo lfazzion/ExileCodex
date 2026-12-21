@@ -1,0 +1,9 @@
+Item Class: Quarterstaves
+Rarity: Normal
+Gothic Quarterstaff
+--------
+Quality: +5% (augmented)
+--------
+Requires: Level 50, 80 Str, 40 Dex
+--------
+Item Level: 60

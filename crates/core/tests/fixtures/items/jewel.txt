@@ -1,0 +1,9 @@
+Item Class: Jewels
+Rarity: Rare
+Dread Eye
+Ruby
+--------
+Item Level: 82
+--------
+10% increased Fire Damage
++8 to Strength

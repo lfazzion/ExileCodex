@@ -1,0 +1,9 @@
+Item Class: Amulets
+Rarity: Rare
+Lapis Amulet
+--------
+Requires: Level 60
+--------
+Item Level: 83
+--------
+Unidentified

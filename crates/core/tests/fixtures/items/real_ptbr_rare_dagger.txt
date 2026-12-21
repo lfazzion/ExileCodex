@@ -1,0 +1,25 @@
+Classe do Item: Adagas
+Raridade: Raro
+Bisturi Temporal
+Faca de Esfolar
+--------
+Dano Físico: 12-32 (augmented)
+Dano Elétrico: 1-18 (lightning)
+Chance de Golpe Crítico: 14.00%
+Ataques por Segundo: 1.70
+--------
+Requer: Nível 16, 21 Des, 16 Int
+--------
+Nível do Item: 23
+--------
+{ Modificador Implícito — Vida }
+Ganha 10(8-12) de vida por inimigo morto
+--------
+{ Modificador de Prefixo "Infusão"(Nível: 5) — Dano, Elemental, Fogo, Frio, Eletricidade }
+Dano elemental com ataques aumentado em 49(36-52)%
+{ Modificador de Prefixo "Serrilhado"(Nível: 7) — Dano, Físico, Ataque }
+Dano físico aumentado em 52(50-64)%
+{ Modificador de Prefixo "Zumbidor"(Nível: 9) — Dano, Elemental, Eletricidade, Ataque }
+Adiciona de 1 a 18(13-19) de dano elétrico
+{ Modificador de Sufixo "do Brigão"(Nível: 5) }
+Causa acúmulo de atordoamento aumentado em 37(31-40)%

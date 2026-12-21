@@ -1,0 +1,7 @@
+Item Class: Uncut Gems
+Rarity: Currency
+Uncut Skill Gem
+--------
+Level: 14
+--------
+Right click to cut into a Skill Gem.

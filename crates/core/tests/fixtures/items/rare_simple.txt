@@ -1,0 +1,12 @@
+Item Class: Helmets
+Rarity: Rare
+Grim Crown
+Iron Circlet
+--------
+Item Level: 70
+--------
++40 to maximum Mana
++15% to Cold Resistance
++12 to Intelligence
+--------
+Mirrored

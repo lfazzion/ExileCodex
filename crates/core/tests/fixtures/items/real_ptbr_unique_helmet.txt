@@ -1,0 +1,20 @@
+Classe do Item: Elmos
+Raridade: Único
+Coroa de Espinhos
+Coroa de Galhos
+--------
+Escudo de Energia: 119 (augmented)
+--------
+Nível do Item: 21
+--------
+{ Modificador Único — Escudo de Energia }
++100(100-150) de escudo de energia máximo
+{ Modificador Único }
+Perde 5 de vida ao usar uma habilidade
+{ Modificador Único — Dano, Físico }
+4(3-5) a 9(6-10) de dano de espinhos físico
+{ Modificador Único — Dano, Conjurador }
+Sintonia com a Dor — Valor não escalável
+--------
+Erga com leveza, porte devagar.
+Os espinhos têm pontas para dentro e para fora.

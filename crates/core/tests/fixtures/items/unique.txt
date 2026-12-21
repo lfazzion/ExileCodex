@@ -1,0 +1,16 @@
+Item Class: Rings
+Rarity: Unique
+Ventor's Gamble
+Gold Ring
+--------
+Requirements:
+Level: 48
+--------
+Item Level: 75
+--------
++10 to Strength (rune)
+--------
++28(20-30)% to Fire Resistance
+12(10-20)% increased Rarity of Items found
+--------
+Corrupted

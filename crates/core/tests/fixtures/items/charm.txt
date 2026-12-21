@@ -1,0 +1,8 @@
+Item Class: Charms
+Rarity: Magic
+Staunching Ruby Charm
+--------
+Lasts 4 Seconds
+Item Level: 55
+--------
++5 to maximum Life (enchant)

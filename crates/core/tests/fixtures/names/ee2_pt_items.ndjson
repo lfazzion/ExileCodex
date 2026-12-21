@@ -1,0 +1,8 @@
+{"name": "Orbe Divino", "refName": "Divine Orb", "namespace": "ITEM", "tags": [], "tradeTag": "divine", "craftable": {"category": "Currency"}, "w": 1, "h": 1}
+{"name": "Orbe Exaltado", "refName": "Exalted Orb", "namespace": "ITEM", "tags": [], "tradeTag": "exalted", "craftable": {"category": "Currency"}, "w": 1, "h": 1}
+{"name": "Faca de Esfolar", "refName": "Skinning Knife", "namespace": "ITEM", "tags": ["maraketh_basetype"], "craftable": {"category": "Dagger"}, "w": 1, "h": 3}
+{"name": "Coroa de Galhos", "refName": "Twig Circlet", "namespace": "ITEM", "tags": ["int_armour", "ezomyte_basetype"], "craftable": {"category": "Helmet"}, "w": 2, "h": 2, "armour": {"es": [19, 19]}}
+{"name": "Gema de Habilidade Bruta (Nível 1)", "refName": "Uncut Skill Gem (Level 1)", "namespace": "ITEM", "tags": [], "tradeTag": "uncut-skill-gem-1", "craftable": {"category": "UncutSkillGem"}, "w": 1, "h": 1}
+{"name": "Gema de Habilidade Bruta (Nível 1)", "refName": "Uncut Skill Gem (Level 1)", "namespace": "ITEM", "tags": [], "tradeTag": "uncut-skill-gem-1", "craftable": {"category": "UncutSkillGem"}, "w": 1, "h": 1}
+{"name": "Coroa de Espinhos", "refName": "Crown of Thorns", "namespace": "UNIQUE", "unique": {"base": "Twig Circlet"}, "tags": ["int_armour", "ezomyte_basetype"], "w": 2, "h": 2}
+{"name": "Coroa de Espinhos", "refName": "Crown of Thorns", "namespace": "UNIQUE", "unique": {"base": "Runemastered Twig Circlet"}, "tags": ["int_armour", "ezomyte_basetype", "runeforged"], "w": 2, "h": 2}

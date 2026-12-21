@@ -1,0 +1,27 @@
+Item Class: Body Armours
+Rarity: Rare
+Doom Shell
+Full Plate
+--------
+Quality: +12% (augmented)
+Armour: 520 (augmented)
+--------
+Requirements:
+Level: 65
+Str: 120
+--------
+Sockets: S S
+--------
+Item Level: 81
+--------
+{ Implicit Modifier — Defences }
++8(5-10)% to all Elemental Resistances (implicit)
+--------
+{ Prefix Modifier "Stalwart" (Tier: 3) — Life }
++80(70-89) to maximum Life
+{ Suffix Modifier "of the Whale" (Tier: 2) — Elemental, Resistance }
++31(30-35)% to Fire Resistance
+{ Desecrated Prefix Modifier "Amanamu's" (Tier: 1) — Life }
++10(8-12)% increased maximum Life
+--------
+Sanctified

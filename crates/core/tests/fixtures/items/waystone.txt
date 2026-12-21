@@ -1,0 +1,12 @@
+Item Class: Waystones
+Rarity: Rare
+Chaos Hollow
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+Item Level: 79
+--------
++30% Monster Pack Size
+Monsters have 20% increased Attack Speed
+--------
+Can be used in a Map Device.

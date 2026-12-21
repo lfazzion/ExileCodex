@@ -1,0 +1,170 @@
+use std::io::Read;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use exc_core::economy::{PriceCache, default_cache_path};
+use exc_core::item::{self, Lang, Rarity};
+use exc_core::names::{NameMap, default_names_path};
+
+/// Tradução de nomes muda só com patch do jogo: revalida a cada 7 dias.
+const NAMES_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+
+/// Carrega o mapa de nomes do idioma; baixa se ausente ou velho.
+fn load_or_build_names(lang: &str) -> Result<NameMap> {
+    let path = default_names_path(lang);
+    if let Ok(m) = NameMap::load(&path) {
+        if exc_core::economy::now_secs().saturating_sub(m.fetched_at) < NAMES_MAX_AGE_SECS {
+            return Ok(m);
+        }
+    }
+    let m = NameMap::build(lang)?;
+    m.save(&path)?;
+    Ok(m)
+}
+
+/// Cache é considerado velho depois disto (o poe.ninja atualiza ~1x/hora no PoE2).
+const MAX_AGE_SECS: u64 = 3600;
+
+/// ExileCodex: builds, preços e filtros para Path of Exile 2.
+/// Saída curta por padrão; use --json para saída estruturada.
+#[derive(Parser)]
+#[command(name = "exc", version)]
+struct Cli {
+    /// Saída em JSON compacto
+    #[arg(long, global = true)]
+    json: bool,
+    /// Caminho do cache de preços (padrão: %LOCALAPPDATA%\ExileCodex\cache\prices.json)
+    #[arg(long, global = true)]
+    cache: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Atualiza o cache de preços do poe.ninja
+    Sync {
+        /// Liga (padrão: a liga temporária atual)
+        #[arg(long)]
+        league: Option<String>,
+    },
+    /// Preço de um item: texto copiado com Ctrl+C, via arquivo ou stdin
+    Price {
+        /// Arquivo com o texto do item (padrão: stdin)
+        file: Option<PathBuf>,
+    },
+    /// Calcula e compara builds com o Path of Building
+    Build,
+    /// Gera o filtro de itens para a build e a liga atual
+    Filter,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let cache_path = cli.cache.clone().unwrap_or_else(default_cache_path);
+    match cli.cmd {
+        Cmd::Sync { league } => sync(&cache_path, league.as_deref(), cli.json),
+        Cmd::Price { file } => price(&cache_path, file, cli.json),
+        Cmd::Build | Cmd::Filter => anyhow::bail!("ainda não implementado"),
+    }
+}
+
+fn sync(path: &PathBuf, league: Option<&str>, json: bool) -> Result<()> {
+    let (cache, rep) = PriceCache::sync(league)?;
+    cache.save(path)?;
+    // Cliente do usuário é pt-BR; mantém a tradução de nomes em dia junto.
+    let names = load_or_build_names("pt")?;
+    if json {
+        let failed: Vec<_> = rep.failed.iter().map(|(t, e)| serde_json::json!({"type": t, "error": e})).collect();
+        println!(
+            "{}",
+            serde_json::json!({"league": rep.league, "entries": rep.entries, "names_pt": names.len(), "ms": rep.elapsed_ms as u64, "failed": failed})
+        );
+    } else {
+        println!("{}: {} preços em {} ms; {} nomes pt", rep.league, rep.entries, rep.elapsed_ms, names.len());
+        for (t, e) in &rep.failed {
+            println!("falhou {t}: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn price(path: &PathBuf, file: Option<PathBuf>, json: bool) -> Result<()> {
+    let text = match file {
+        Some(f) => std::fs::read_to_string(&f).with_context(|| format!("lendo {}", f.display()))?,
+        None => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            s
+        }
+    };
+    let it = item::parse(&text)?;
+    let cache = PriceCache::load(path).context("cache de preços ausente: rode `exc sync`")?;
+    let stale = cache.is_stale(MAX_AGE_SECS);
+
+    // Cliente em pt-BR: traduz nomes para o inglês do poe.ninja.
+    let names = match it.lang {
+        Lang::PtBr => Some(load_or_build_names("pt")?),
+        Lang::En => None,
+    };
+    let tr = |s: &str| -> String {
+        names.as_ref().and_then(|m| m.to_en(s)).unwrap_or(s).to_string()
+    };
+    // Nome da gema bruta com nível, no idioma do cliente.
+    let lvl_word = if names.is_some() { "Nível" } else { "Level" };
+
+    let name = tr(it.price_name());
+    let hit = match (it.rarity, it.name) {
+        (Rarity::Unique, Some(n)) => {
+            let n = tr(n);
+            cache.lookup_variant(&n, &tr(it.base_type)).or_else(|| cache.lookup(&n))
+        }
+        _ => cache.lookup(&name).or_else(|| {
+            // poe.ninja nomeia gemas brutas com o nível: "Uncut Skill Gem (Level 14)".
+            it.gem_level.and_then(|lv| {
+                cache.lookup(&tr(&format!("{} ({lvl_word} {lv})", it.price_name())))
+            })
+        }),
+    };
+    let qty = it.stack_size.map(|(n, _)| n).unwrap_or(1) as f64;
+
+    match hit {
+        Some(p) => {
+            let div = p.value * qty;
+            let ex = cache.to_exalted(div);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"name": p.name, "qty": qty, "divine": div, "exalted": ex,
+                        "unit_divine": p.value, "category": p.category, "listings": p.listings,
+                        "league": cache.league, "stale": stale})
+                );
+            } else {
+                let q = if qty > 1.0 { format!(" x{qty}") } else { String::new() };
+                println!("{}{q}: {} | {ex:.1} ex ({})", p.name, fmt_div(div), p.category);
+                if stale {
+                    println!("aviso: cache com mais de 1 h; rode `exc sync`");
+                }
+            }
+        }
+        None => {
+            let why = match it.rarity {
+                Rarity::Rare | Rarity::Magic | Rarity::Normal => "sem preço no poe.ninja (raro/mágico/base: precisa do trade2)",
+                Rarity::Gem => "gemas lapidadas não têm preço no poe.ninja (só as brutas)",
+                _ => "não encontrado no cache",
+            };
+            if json {
+                println!("{}", serde_json::json!({"name": name, "found": false, "reason": why}));
+            } else {
+                println!("{name}: {why}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Valor em divine, com mais casas quando é fração.
+fn fmt_div(div: f64) -> String {
+    if div >= 1.0 { format!("{div:.2} div") } else { format!("{div:.4} div") }
+}

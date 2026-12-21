@@ -1,0 +1,18 @@
+Classe do Item: Frascos de Vida
+Raridade: Mágico
+Frasco de Vida Gigante Puro do Praticante
+--------
+Recupera 340 de Vida em 2,70 (augmented) Segundos
+Consome 8 (augmented) de 75 Cargas ao usar
+75 Carga(s) no Momento
+--------
+Requer: Nível 23
+--------
+Nível do Item: 24
+--------
+{ Modificador de Prefixo "Puro"(Nível: 5) }
+Velocidade de recuperação aumentada em 49(46-50)%
+{ Modificador de Sufixo "do Praticante"(Nível: 5) }
+Cargas por uso reduzidas em 20(20-18)%
+--------
+Clique com o botão direito para beber. Só pode armazenar cargas enquanto estiver no cinto. Recarrega em poços ou ao matar monstros.

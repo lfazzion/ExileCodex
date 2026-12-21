@@ -1,0 +1,42 @@
+Classe do Item: Gemas de Habilidade
+Raridade: Gema
+Lâmina da Noite
+--------
+Ataque, Ativação, Corpo a Corpo, Golpe, Área, Duração, Vestígio
+Nível: 3
+Custo: 8 de Mana
+Velocidade de Ataque: 80% de base
+Dano de Ataque: 67%
+--------
+Requer: Nível 6, 9 Des, 9 Int
+Requer: Adaga
+--------
+Encaixes: G G
+--------
+Você trespassa com sua adaga, ativando Aperto da Escuridão ao atingir os inimigos. Ao emboscar, você avança em direção ao alvo e atinge todos os inimigos em uma ampla área de alcance.
+--------
+Lâmina da Noite
+--------
+Golpes Normais
+--------
++0.5 m para o alcance do golpe corpo a corpo
+ㅤ+30% de velocidade de ataque ao empunhar duas armas
+--------
+Emboscada
+--------
+ㅤ+40% de velocidade de ataque
++0.5 m para o alcance do golpe corpo a corpo
+Ao usar duas armas, ambas as armas atingem separadamente com
+-35% de dano
+--------
+Aperto da Escuridão
+--------
+Dano de Ataque: 30%
+--------
+Inflige a penalidade Envolver em Trevas. Alvos envoltos em trevas também explodem se forem mortos, imobilizados ou se a penalidade for consumida. A explosão causa dano de ataque e deixa para trás um vestígio que concede 3 de Trevas ao ser coletado.
+--------
+Vestígios duram 12 segundos
+Raio da explosão: 1.8 metros
+Envolver em Trevas dura 6 s
+--------
+Habilidades podem ser gerenciadas no Painel de Habilidades.

@@ -1,0 +1,14 @@
+Item Class: Life Flasks
+Rarity: Magic
+Stoic Greater Life Flask of Staunching
+--------
+Quality: +10% (augmented)
+Recovers 1,200 Life over 3 Seconds
+Consumes 15 of 60 Charges on use
+--------
+Requirements:
+Level: 40
+--------
+Item Level: 50
+--------
++12% to Recovery Amount
