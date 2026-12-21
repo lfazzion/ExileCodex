@@ -1,17 +1,22 @@
 //! exc-overlay: preço de item por atalho global, lendo só o texto copiado pelo jogo (Ctrl+Alt+C).
-//! Nunca toca na memória do jogo. Uma tecla = uma ação.
+//! Nunca toca na memória do jogo. Uma tecla = uma ação = uma cópia = uma leitura da área de transferência;
+//! sem timers nem laços que enviem entrada ao jogo e sem movimento automático do mouse.
 //!
 //! Win32 puro via `windows-sys`: sem runtime, sem janela de console, sem fila de eventos além do
 //! `GetMessage` (CPU ociosa = 0; o único timer só existe enquanto o popup está visível).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
 mod data;
+mod history;
+mod mouse;
 mod rare;
 mod sys;
 mod view;
 
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,48 +29,92 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use exc_core::item;
+
 use view::{Line, Style};
 
 // ---------- configuração (constantes) ----------
 /// Só age quando a janela em primeiro plano começa com este título.
 const GAME_TITLE: &str = "Path of Exile 2";
-/// Atalho de preço: Ctrl+D.
-const PRICE_MODS: u32 = MOD_CONTROL | MOD_NOREPEAT;
-const PRICE_VK: u32 = sys::VK_D as u32;
 /// Sair: Ctrl+Shift+Q.
 const QUIT_MODS: u32 = MOD_CONTROL | MOD_SHIFT;
 const QUIT_VK: u32 = sys::VK_Q as u32;
-/// Espera máxima pela cópia do jogo em cada tentativa.
+/// Espera máxima pela cópia do jogo (uma única cópia por toque).
 const COPY_WAIT: Duration = Duration::from_millis(150);
-const POPUP_LIFETIME: Duration = Duration::from_secs(6);
+/// Tempo máximo sem atualização do conteúdo (a chegada do trade zera a contagem).
+const POPUP_LIFETIME: Duration = Duration::from_secs(20);
+/// Segundo toque no mesmo item dentro disto força a consulta nova.
+const FORCE_WINDOW: Duration = Duration::from_secs(4);
 /// Fecha se o mouse andar mais que isto (px a 96 dpi) de onde o popup abriu.
-const MOVE_CLOSE_PX: i32 = 150;
+const MOVE_CLOSE_PX: i32 = 400;
 const ALPHA: u8 = 235;
 const FONT_PT: i32 = 11;
 const MAX_TEXT_W: i32 = 520; // px a 96 dpi
 
 const ID_PRICE: i32 = 1;
 const ID_QUIT: i32 = 2;
+const ID_HISTORY: i32 = 3;
 const TIMER_POLL: usize = 1;
-const TIMER_REHOOK: usize = 2;
+/// Um timer por atalho (`TIMER_REHOOK + id`): religa o atalho depois de devolver a tecla ao app.
+const TIMER_REHOOK: usize = 10;
 const WM_RARE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 /// Enviada por uma segunda instância: mostra o aviso de novo.
 const WM_BALLOON: u32 = WM_APP + 3;
+/// O histórico mudou: atualiza a lista se estiver aberta.
+const WM_HISTORY: u32 = WM_APP + 4;
+/// Clique do meio com modificador (vindo do gancho do mouse); wparam = ação.
+const WM_MOUSE_ACT: u32 = WM_APP + 5;
 const TRAY_ID: u32 = 1;
 const CMD_REFRESH: usize = 101;
 const CMD_LOG: usize = 102;
 const CMD_QUIT: usize = 103;
-const TIP: &str = "ExileCodex \u{2014} Ctrl+D sobre um item";
+const CMD_HISTORY: usize = 104;
+const CMD_CLEAR: usize = 105;
 const BALLOON_TITLE: &str = "ExileCodex ativo";
-const BALLOON_TEXT: &str = "Passe o mouse sobre um item no jogo e aperte Ctrl+D. Ctrl+Shift+Q fecha.";
+
+static CFG: OnceLock<config::Config> = OnceLock::new();
+
+fn cfg() -> &'static config::Config {
+    CFG.get_or_init(config::Config::default)
+}
+
+fn tip_text() -> String {
+    let c = cfg();
+    let short = |k: &Option<config::Key>, m: &Option<config::Mouse>| match (k, m) {
+        (Some(k), _) => k.label.clone(),
+        (None, Some(m)) => m.label(),
+        _ => "-".into(),
+    };
+    format!("ExileCodex \u{2014} {} preço \u{b7} {} histórico", short(&c.price_key, &c.price_mouse), short(&c.history_key, &c.history_mouse))
+}
+
+fn balloon_text() -> String {
+    let c = cfg();
+    format!(
+        "Preço: {}. Histórico: {}. Ctrl+Shift+Q fecha.",
+        config::describe(&c.price_key, &c.price_mouse),
+        config::describe(&c.history_key, &c.history_mouse)
+    )
+}
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 
 static GEN: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Resultado de preço de um item.
+    Price,
+    /// Lista do histórico.
+    List,
+}
+
 struct Ui {
+    mode: Cell<Mode>,
+    /// Último toque na tecla de preço (hash do item, instante): o segundo toque força a consulta nova.
+    last_press: RefCell<Option<(String, Instant)>>,
     lines: RefCell<Vec<Line>>,
     /// Linhas fixas (sem o marcador "consultando"), base para a resposta do trade.
     header: RefCell<Vec<Line>>,
@@ -80,6 +129,8 @@ struct Ui {
 
 thread_local! {
     static UI: Ui = const { Ui {
+        mode: Cell::new(Mode::Price),
+        last_press: RefCell::new(None),
         lines: RefCell::new(Vec::new()),
         header: RefCell::new(Vec::new()),
         visible: Cell::new(false),
@@ -139,8 +190,8 @@ fn monitor_dpi(p: POINT) -> (HMONITOR, u32) {
     }
 }
 
-/// Mede, posiciona e mostra o popup sem ativá-lo. `keep_pos`: atualização do mesmo popup (trade).
-fn show(hwnd: HWND, lines: Vec<Line>, keep_pos: bool) {
+/// Mede, posiciona e mostra o popup sem ativá-lo. `keep_pos`: atualização do mesmo popup (trade ou lista).
+fn show(hwnd: HWND, lines: Vec<Line>, keep_pos: bool, mode: Mode) {
     UI.with(|ui| unsafe {
         let mut cp = POINT { x: 0, y: 0 };
         GetCursorPos(&mut cp);
@@ -184,6 +235,7 @@ fn show(hwnd: HWND, lines: Vec<Line>, keep_pos: bool) {
         ui.pos.set(POINT { x, y });
 
         *ui.lines.borrow_mut() = lines;
+        ui.mode.set(mode);
         ui.visible.set(true);
         ui.opened.set(Some(Instant::now()));
         let ok = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -246,8 +298,9 @@ fn paint(hwnd: HWND) {
 }
 
 /// Poll leve enquanto o popup está aberto: Esc, mouse longe, tempo. Não captura Esc do jogo.
+/// A lista do histórico só fecha com Esc (ou pela tecla, ou clicando nela).
 fn poll(hwnd: HWND) {
-    let (open, origin, opened, dpi) = UI.with(|u| (u.visible.get(), u.origin.get(), u.opened.get(), u.dpi.get()));
+    let (open, origin, opened, dpi, mode) = UI.with(|u| (u.visible.get(), u.origin.get(), u.opened.get(), u.dpi.get(), u.mode.get()));
     if !open {
         hide(hwnd);
         return;
@@ -256,84 +309,210 @@ fn poll(hwnd: HWND) {
     unsafe { GetCursorPos(&mut cp) };
     let lim = MOVE_CLOSE_PX * dpi as i32 / 96;
     let (dx, dy) = (cp.x - origin.x, cp.y - origin.y);
-    let far = dx * dx + dy * dy > lim * lim;
-    let old = opened.is_some_and(|t| t.elapsed() > POPUP_LIFETIME);
+    let far = mode == Mode::Price && dx * dx + dy * dy > lim * lim;
+    let old = mode == Mode::Price && opened.is_some_and(|t| t.elapsed() > POPUP_LIFETIME);
     if sys::is_down(sys::VK_ESC) || far || old {
         hide(hwnd);
     }
 }
 
-/// Copia o item do jogo e devolve o texto + resposta. Restaura o clipboard do usuário.
-fn capture(d: &data::Data) -> Option<(String, view::Reply)> {
-    let now = exc_core::economy::now_secs();
-    // Avançado (com tiers/afixos) primeiro; simples como reserva se o parse falhar.
-    for keys in [&[sys::CTRL, sys::ALT, sys::VK_C][..], &[sys::CTRL, sys::VK_C][..]] {
-        let before = sys::seq();
-        sys::chord(keys);
-        let t0 = Instant::now();
-        while sys::seq() == before && t0.elapsed() < COPY_WAIT {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        if sys::seq() == before {
-            sys::log(&format!("copiar {keys:x?}: clipboard não mudou em {COPY_WAIT:?}"));
-            continue;
-        }
-        let got = sys::get_text();
-        if got.is_none() {
-            sys::log("clipboard mudou mas sem texto");
-        }
-        if let Some(text) = got {
-            match view::evaluate(&text, d.cache.as_deref(), d.names.as_deref(), now) {
-                Ok(r) => return Some((text, r)),
-                Err(e) => sys::log(&format!("item não reconhecido ({keys:x?}): {e:#}")),
-            }
-        }
+/// Uma cópia (Ctrl+Alt+C) e uma leitura da área de transferência por toque. Sem segunda tentativa.
+fn copy_text() -> Option<String> {
+    let before = sys::seq();
+    sys::copy_advanced();
+    let t0 = Instant::now();
+    while sys::seq() == before && t0.elapsed() < COPY_WAIT {
+        std::thread::sleep(Duration::from_millis(2));
     }
-    None
+    if sys::seq() == before {
+        sys::log(&format!("copiar: área de transferência não mudou em {COPY_WAIT:?}"));
+        return None;
+    }
+    let got = sys::get_text();
+    if got.is_none() {
+        sys::log("área de transferência mudou mas sem texto");
+    }
+    got
+}
+
+fn msg_lines(title: &str, hint: &str) -> Vec<Line> {
+    vec![Line { text: title.into(), style: Style::Warn }, Line { text: hint.into(), style: Style::Dim }]
+}
+
+/// Tecla do jogo (preço ou histórico): age só com o jogo em foco; fora dele devolve a tecla ao app.
+fn game_key(hwnd: HWND, id: i32, act: fn(HWND)) {
+    if sys::game_is_foreground(GAME_TITLE) {
+        act(hwnd);
+        return;
+    }
+    let Some(k) = key_for(id) else { return };
+    sys::log(&format!("{}: fora do jogo ({:?}), tecla devolvida", k.label, sys::foreground_title()));
+    // O atalho fica solto por um instante (o SendInput é assíncrono; religar já faria a própria
+    // tecla disparar de novo).
+    unsafe { UnregisterHotKey(hwnd, id) };
+    sys::chord(&key_chord(k));
+    unsafe { SetTimer(hwnd, TIMER_REHOOK + id as usize, 80, None) };
+}
+
+fn key_for(id: i32) -> Option<&'static config::Key> {
+    match id {
+        ID_PRICE => cfg().price_key.as_ref(),
+        ID_HISTORY => cfg().history_key.as_ref(),
+        _ => None,
+    }
+}
+
+fn key_chord(k: &config::Key) -> Vec<u16> {
+    let mut v = Vec::with_capacity(4);
+    if k.mods & MOD_CONTROL != 0 {
+        v.push(sys::CTRL);
+    }
+    if k.mods & MOD_ALT != 0 {
+        v.push(sys::ALT);
+    }
+    if k.mods & MOD_SHIFT != 0 {
+        v.push(VK_SHIFT);
+    }
+    v.push(k.vk as u16);
+    v
+}
+
+fn price_label() -> String {
+    cfg().price_key.as_ref().map(|k| k.label.clone()).or_else(|| cfg().price_mouse.map(|m| m.label())).unwrap_or_else(|| "a tecla de preço".into())
 }
 
 fn on_price(hwnd: HWND) {
-    let title = sys::foreground_title();
-    sys::log(&format!("Ctrl+D: janela em foco = {title:?}"));
-    if !title.starts_with(GAME_TITLE) {
-        // Não é o jogo: devolve a tecla ao app em foco. O atalho fica solto por um instante
-        // (o SendInput é assíncrono; religar já faria o próprio Ctrl+D disparar de novo).
-        unsafe { UnregisterHotKey(hwnd, ID_PRICE) };
-        sys::chord(&[sys::CTRL, sys::VK_D]);
-        unsafe { SetTimer(hwnd, TIMER_REHOOK, 80, None) };
-        return;
-    }
+    sys::log("preço: toque no jogo");
     let d = data::current();
     let prev = sys::snapshot();
-    let got = capture(&d);
+    let text = copy_text();
     sys::restore(prev);
 
-    present(hwnd, got, d);
+    let Some(text) = text else {
+        return present_msg(hwnd, msg_lines("Nenhum item copiado", "aponte o mouse para um item e tente de novo"));
+    };
+    match view::evaluate(&text, d.cache.as_deref(), d.names.as_deref(), exc_core::economy::now_secs()) {
+        Ok(reply) => present(hwnd, text, reply, d),
+        Err(e) => {
+            sys::log(&format!("item não reconhecido: {e:#}"));
+            present_msg(hwnd, msg_lines("não reconheci o item", "aponte para um item do jogo e tente de novo"));
+        }
+    }
 }
 
-/// Mostra a resposta (ou o aviso de nada copiado) e dispara a consulta de raro, se couber.
-fn present(hwnd: HWND, got: Option<(String, view::Reply)>, d: data::Data) {
-    let generation = GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    match got {
-        Some((text, reply)) => {
-            let mut lines = reply.lines;
-            if reply.wants_trade {
-                // Tudo menos o marcador final vira o cabeçalho que o resultado do trade completa.
-                let hdr = lines[..lines.len() - 1].to_vec();
-                UI.with(|u| *u.header.borrow_mut() = hdr);
-                rare::submit(rare::Job { text, data: d, generation, hwnd: hwnd as usize }, deliver);
-            }
-            show(hwnd, std::mem::take(&mut lines), false);
-        }
-        None => show(
-            hwnd,
-            vec![
-                Line { text: "Nenhum item copiado".into(), style: Style::Warn },
-                Line { text: "aponte o mouse para um item e tente de novo".into(), style: Style::Dim },
-            ],
-            false,
-        ),
+fn present_msg(hwnd: HWND, lines: Vec<Line>) {
+    GEN.fetch_add(1, Ordering::SeqCst);
+    show(hwnd, lines, false, Mode::Price);
+}
+
+fn title_of(it: &item::Item) -> String {
+    match (it.name, it.base_type) {
+        (Some(n), b) if !b.is_empty() && n != b => format!("{n} ({b})"),
+        (Some(n), _) => n.to_string(),
+        (None, b) => b.to_string(),
     }
+}
+
+/// O segundo toque no mesmo item em até `FORCE_WINDOW` (e sem consulta em andamento) força a consulta nova.
+fn register_press(hex: &str) -> bool {
+    UI.with(|u| {
+        let prev = u.last_press.borrow_mut().take();
+        let recent = prev.is_some_and(|(h, t)| h == hex && t.elapsed() < FORCE_WINDOW);
+        let forced = recent && !history::is_pending(hex);
+        *u.last_press.borrow_mut() = if forced { None } else { Some((hex.to_string(), Instant::now())) };
+        forced
+    })
+}
+
+/// Item com preço no poe.ninja: grava no histórico (o valor é recalculado a cada consulta).
+fn record_ninja(hex: &str, text: &str, d: &data::Data, lines: &[Line]) {
+    let Ok(it) = item::parse(text) else { return };
+    let Some(cache) = d.cache.as_deref() else { return };
+    let names = if it.lang == item::Lang::PtBr { d.names.as_deref() } else { None };
+    let Some((_, unit)) = exc_core::advisor::ninja_unit(cache, names, &it) else { return };
+    let qty = it.stack_size.map(|(n, _)| n).unwrap_or(1).max(1) as f64;
+    let divine = unit * qty;
+    let exalted = cache.to_exalted(divine);
+    history::finish(history::Rec {
+        h: hex.to_string(),
+        title: title_of(&it),
+        text: text.to_string(),
+        ts: 0,
+        verdict: history::verdict_for(Some(exalted), false).into(),
+        divine: Some(divine),
+        exalted: Some(exalted),
+        source: "ninja".into(),
+        note: String::new(),
+        url: None,
+        popup: history::lines_to_popup(lines),
+    });
+}
+
+/// Mostra a resposta e, se couber, decide entre histórico, triagem local e consulta de trade.
+fn present(hwnd: HWND, text: String, reply: view::Reply, d: data::Data) {
+    let generation = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let hex = history::hex(history::hash_text(&text));
+    let forced = register_press(&hex);
+    let key = price_label();
+
+    if !reply.wants_trade {
+        record_ninja(&hex, &text, &d, &reply.lines);
+        notify_history(hwnd as usize);
+        return show(hwnd, reply.lines, false, Mode::Price);
+    }
+
+    // Tudo menos o marcador final é o cabeçalho que o resultado do trade completa.
+    let mut hdr = reply.lines[..reply.lines.len() - 1].to_vec();
+    let parsed = item::parse(&text).ok();
+    let title = parsed.as_ref().map(title_of).unwrap_or_else(|| hdr.first().map(|l| l.text.clone()).unwrap_or_default());
+
+    // Já consultado: resposta na hora, sem trade (a menos que seja o segundo toque).
+    if !forced {
+        if let Some(rec) = history::reusable(&hex) {
+            let age = exc_core::economy::now_secs().saturating_sub(rec.ts);
+            let mut lines = history::popup_to_lines(&rec.popup);
+            lines.push(Line { text: format!("do histórico, {} \u{b7} {key} de novo em 4 s atualiza", history::fmt_age(age)), style: Style::Dim });
+            return show(hwnd, lines, false, Mode::Price);
+        }
+    }
+
+    // Triagem local de raros e mágicos: o que é lixo nem chega ao trade.
+    if let Some(it) = parsed.as_ref().filter(|it| matches!(it.rarity, item::Rarity::Rare | item::Rarity::Magic)) {
+        let tr = exc_core::triage::triage(it);
+        if tr.verdict == exc_core::triage::Verdict::Lixo && !forced {
+            hdr.push(Line { text: format!("provável LIXO ({})", tr.reason), style: Style::Warn });
+            hdr.push(Line { text: format!("{key} de novo em 4 s: forçar trade"), style: Style::Dim });
+            history::finish(history::Rec {
+                h: hex,
+                title,
+                text,
+                ts: 0,
+                verdict: history::V_JUNK.into(),
+                divine: None,
+                exalted: None,
+                source: "triagem".into(),
+                note: tr.reason,
+                url: None,
+                popup: history::lines_to_popup(&hdr),
+            });
+            notify_history(hwnd as usize);
+            return show(hwnd, hdr, false, Mode::Price);
+        }
+        let note = if tr.verdict == exc_core::triage::Verdict::Lixo {
+            "triagem: lixo (forçado, consultando trade)".to_string()
+        } else {
+            format!("triagem: {} ({})", tr.verdict.label(), tr.reason)
+        };
+        hdr.push(Line { text: note, style: Style::Dim });
+    }
+
+    history::begin(&hex, &title, &text);
+    notify_history(hwnd as usize);
+    UI.with(|u| *u.header.borrow_mut() = hdr.clone());
+    let job = rare::Job { text, data: d, generation, hwnd: hwnd as usize, hash: hex, title, header: hdr.clone(), fresh: forced };
+    rare::submit(job, deliver);
+    hdr.push(Line { text: if forced { "atualizando no trade\u{2026}".into() } else { "consultando trade\u{2026}".into() }, style: Style::Dim });
+    show(hwnd, hdr, false, Mode::Price);
 }
 
 /// Chamado na thread do trade: devolve o resultado à thread da UI pela fila de mensagens.
@@ -346,13 +525,34 @@ fn deliver(hwnd: usize, generation: u64, lines: Vec<Line>) {
     }
 }
 
+/// Avisa a janela de que o histórico mudou (qualquer thread).
+fn notify_history(hwnd: usize) {
+    unsafe { PostMessageW(hwnd as HWND, WM_HISTORY, 0, 0) };
+}
+
 fn on_rare_result(hwnd: HWND, generation: u64, lines: Vec<Line>) {
-    if generation != GEN.load(Ordering::SeqCst) || !UI.with(|u| u.visible.get()) {
+    if generation != GEN.load(Ordering::SeqCst) || !UI.with(|u| u.visible.get() && u.mode.get() == Mode::Price) {
         return;
     }
     let mut all = UI.with(|u| u.header.borrow().clone());
     all.extend(lines);
-    show(hwnd, all, true);
+    show(hwnd, all, true, Mode::Price);
+}
+
+/// Tecla do histórico: mostra ou esconde a lista. Não copia nada nem toca no jogo.
+fn on_history(hwnd: HWND) {
+    if UI.with(|u| u.visible.get() && u.mode.get() == Mode::List) {
+        hide(hwnd);
+        return;
+    }
+    GEN.fetch_add(1, Ordering::SeqCst); // resultado de preço atrasado não deve cobrir a lista
+    show(hwnd, history::list_lines(), false, Mode::List);
+}
+
+fn on_history_changed(hwnd: HWND) {
+    if UI.with(|u| u.visible.get() && u.mode.get() == Mode::List) {
+        show(hwnd, history::list_lines(), true, Mode::List);
+    }
 }
 
 // ---------- bandeja ----------
@@ -411,7 +611,7 @@ fn tray_add(hwnd: HWND) {
     n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     n.uCallbackMessage = WM_TRAY;
     n.hIcon = icon as HICON;
-    copy_wide(&mut n.szTip, TIP);
+    copy_wide(&mut n.szTip, &tip_text());
     let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &n) };
     sys::log(&format!("bandeja: ícone adicionado, ok={ok}"));
 }
@@ -438,6 +638,9 @@ fn tray_remove(hwnd: HWND) {
 fn tray_menu(hwnd: HWND) {
     unsafe {
         let m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, CMD_HISTORY, sys::wide(&format!("Ver histórico ({})", history::len())).as_ptr());
+        AppendMenuW(m, MF_STRING, CMD_CLEAR, sys::wide("Limpar histórico").as_ptr());
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, CMD_REFRESH, sys::wide("Atualizar preços agora").as_ptr());
         AppendMenuW(m, MF_STRING, CMD_LOG, sys::wide("Abrir log").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
@@ -457,6 +660,11 @@ fn on_command(hwnd: HWND, id: usize) {
         CMD_REFRESH => {
             data::refresh_now();
             balloon(hwnd, "Atualizando preços em segundo plano.");
+        }
+        CMD_HISTORY => on_history(hwnd),
+        CMD_CLEAR => {
+            history::clear();
+            on_history_changed(hwnd);
         }
         CMD_LOG => unsafe {
             let p = sys::wide(&sys::log_path().to_string_lossy());
@@ -478,7 +686,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_HOTKEY => {
             match wp as i32 {
-                ID_PRICE => on_price(hwnd),
+                ID_PRICE => game_key(hwnd, ID_PRICE, on_price),
+                ID_HISTORY => game_key(hwnd, ID_HISTORY, on_history),
                 ID_QUIT => unsafe {
                     DestroyWindow(hwnd);
                 },
@@ -489,12 +698,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             match wp {
                 TIMER_POLL => poll(hwnd),
-                TIMER_REHOOK => unsafe {
-                    KillTimer(hwnd, TIMER_REHOOK);
-                    RegisterHotKey(hwnd, ID_PRICE, PRICE_MODS, PRICE_VK);
+                t if t > TIMER_REHOOK => unsafe {
+                    KillTimer(hwnd, t);
+                    if let Some(k) = key_for((t - TIMER_REHOOK) as i32) {
+                        RegisterHotKey(hwnd, (t - TIMER_REHOOK) as i32, k.mods | MOD_NOREPEAT, k.vk);
+                    }
                 },
                 _ => {}
             }
+            0
+        }
+        WM_MOUSE_ACT => {
+            match wp {
+                mouse::ACT_PRICE => on_price(hwnd),
+                mouse::ACT_HISTORY => on_history(hwnd),
+                _ => {}
+            }
+            0
+        }
+        WM_HISTORY => {
+            on_history_changed(hwnd);
             0
         }
         WM_RARE => {
@@ -513,7 +736,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_BALLOON => {
-            balloon(hwnd, BALLOON_TEXT);
+            balloon(hwnd, &balloon_text());
             0
         }
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
@@ -525,8 +748,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_ERASEBKGND => 1,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            hide(hwnd);
+            0
+        }
         WM_MOUSEACTIVATE => 3, // MA_NOACTIVATE
         WM_DESTROY => {
+            mouse::uninstall();
             tray_remove(hwnd);
             unsafe { PostQuitMessage(0) };
             0
@@ -554,6 +782,8 @@ fn main() {
             return;
         }
 
+        let _ = CFG.set(config::load());
+        history::load();
         data::load_from_disk();
         data::spawn_refresher();
 
@@ -565,9 +795,9 @@ fn main() {
         RegisterClassW(&wc);
 
         let title = sys::wide("ExileCodex Overlay");
-        // Topmost, fora do Alt+Tab, nunca ativa e transparente ao mouse (clique passa para o jogo).
+        // Topmost, fora do Alt+Tab, nunca ativa; clicar no popup o fecha (sem tirar o foco do jogo).
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class.as_ptr(),
             title.as_ptr(),
             WS_POPUP,
@@ -585,26 +815,48 @@ fn main() {
             return;
         }
         SetLayeredWindowAttributes(hwnd, 0, ALPHA, LWA_ALPHA);
+        rare::init_notify(hwnd as usize, notify_history);
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(sys::wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
         tray_add(hwnd);
-        let price_ok = RegisterHotKey(hwnd, ID_PRICE, PRICE_MODS, PRICE_VK) != 0;
-        if !price_ok {
-            sys::log("RegisterHotKey(Ctrl+D) falhou: já em uso por outro programa?");
+        // Teste visual sem tocar nas teclas do usuário: EXC_OVERLAY_NO_INPUT=1 pula atalhos e gancho.
+        let no_input = std::env::var_os("EXC_OVERLAY_NO_INPUT").is_some();
+        let c = cfg();
+        let mut failed: Vec<String> = Vec::new();
+        if !no_input {
+            for (id, key) in [(ID_PRICE, &c.price_key), (ID_HISTORY, &c.history_key)] {
+                if let Some(k) = key {
+                    if RegisterHotKey(hwnd, id, k.mods | MOD_NOREPEAT, k.vk) == 0 {
+                        sys::log(&format!("RegisterHotKey({}) falhou: já em uso por outro programa?", k.label));
+                        failed.push(k.label.clone());
+                    }
+                }
+            }
+            if RegisterHotKey(hwnd, ID_QUIT, QUIT_MODS, QUIT_VK) == 0 {
+                sys::log("RegisterHotKey(Ctrl+Shift+Q) falhou");
+            }
+            if mouse::install(hwnd, WM_MOUSE_ACT, GAME_TITLE, c.price_mouse, c.history_mouse) {
+                sys::log("gancho do mouse instalado");
+            } else if c.price_mouse.is_some() || c.history_mouse.is_some() {
+                sys::log("gancho do mouse falhou");
+            }
         }
-        if RegisterHotKey(hwnd, ID_QUIT, QUIT_MODS, QUIT_VK) == 0 {
-            sys::log("RegisterHotKey(Ctrl+Shift+Q) falhou");
+        sys::log(&format!("overlay iniciado: preço = {}, histórico = {}", config::describe(&c.price_key, &c.price_mouse), config::describe(&c.history_key, &c.history_mouse)));
+        if failed.is_empty() {
+            balloon(hwnd, &balloon_text());
+        } else {
+            balloon(hwnd, &format!("Atalho em uso por outro programa: {}. Mude em config.toml. Use o menu da bandeja para sair.", failed.join(", ")));
         }
-        sys::log("overlay iniciado");
-        balloon(hwnd, if price_ok { BALLOON_TEXT } else { "Ctrl+D está em uso por outro programa. Use o menu da bandeja para sair." });
         // `--demo <arquivo>`: mostra o popup desse item sem depender do jogo (teste visual).
         let args: Vec<String> = std::env::args().collect();
         if let Some(i) = args.iter().position(|a| a == "--demo")
             && let Some(Ok(t)) = args.get(i + 1).map(std::fs::read_to_string)
         {
             let d = data::current();
-            let r = view::evaluate(&t, d.cache.as_deref(), d.names.as_deref(), exc_core::economy::now_secs()).ok().map(|r| (t, r));
-            present(hwnd, r, d);
+            match view::evaluate(&t, d.cache.as_deref(), d.names.as_deref(), exc_core::economy::now_secs()) {
+                Ok(r) => present(hwnd, t, r, d),
+                Err(_) => present_msg(hwnd, msg_lines("não reconheci o item", "")),
+            }
         }
 
         let mut msg: MSG = std::mem::zeroed();

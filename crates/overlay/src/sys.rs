@@ -161,13 +161,44 @@ pub fn chord(keys: &[u16]) {
 }
 
 pub const VK_C: u16 = 0x43;
-pub const VK_D: u16 = 0x44;
 pub const VK_Q: u16 = 0x51;
 pub const VK_ESC: u16 = VK_ESCAPE;
 pub const CTRL: u16 = VK_CONTROL;
 pub const ALT: u16 = VK_MENU;
 
+/// Ctrl+Alt+C (cópia avançada do jogo) num único SendInput. Ctrl/Alt já pressionados fisicamente
+/// não são repetidos; Shift pressionado é solto antes e pressionado de novo depois, para o jogo
+/// não ver Ctrl+Alt+Shift+C (atalho com clique do meio + Shift).
+pub fn copy_advanced() {
+    let mut ins: Vec<INPUT> = Vec::with_capacity(9);
+    let shift = is_down(VK_SHIFT);
+    if shift {
+        ins.push(key_input(VK_SHIFT, true));
+    }
+    let keys = [CTRL, ALT, VK_C];
+    let held: Vec<bool> = keys.iter().map(|&k| matches!(k, VK_CONTROL | VK_MENU) && is_down(k)).collect();
+    for (i, &k) in keys.iter().enumerate() {
+        if !held[i] {
+            ins.push(key_input(k, false));
+        }
+    }
+    for (i, &k) in keys.iter().enumerate().rev() {
+        if !held[i] {
+            ins.push(key_input(k, true));
+        }
+    }
+    if shift {
+        ins.push(key_input(VK_SHIFT, false));
+    }
+    unsafe { SendInput(ins.len() as u32, ins.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+}
+
 // ---------- janela ----------
+
+/// A janela em primeiro plano é o jogo?
+pub fn game_is_foreground(title_prefix: &str) -> bool {
+    foreground_title().starts_with(title_prefix)
+}
 
 pub fn foreground_title() -> String {
     unsafe {

@@ -5,7 +5,7 @@
 //!
 //! Formato do plano: veja `exc_core::advisor`.
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -32,7 +32,7 @@ pub struct Args {
 enum Sub {
     /// Vários itens copiados (arquivo ou stdin): VENDER / GUARDAR / LIXO / ?
     Sell {
-        /// Arquivo com os textos dos itens concatenados (padrão: stdin)
+        /// Arquivo com os textos dos itens concatenados (padrão: stdin se houver pipe; senão o histórico do overlay)
         file: Option<PathBuf>,
         /// Plano da build: itens desejados viram GUARDAR
         #[arg(long)]
@@ -65,6 +65,23 @@ fn load_names() -> Result<NameMap> {
     Ok(m)
 }
 
+/// Textos dos itens consultados pelo overlay (`%LOCALAPPDATA%\ExileCodex\history.json`), separados por linha em branco.
+fn history_texts() -> Result<String> {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    let p = base.join("ExileCodex").join("history.json");
+    let b = std::fs::read(&p).with_context(|| format!("sem arquivo e sem pipe: o histórico do overlay ({}) não existe", p.display()))?;
+    let v: serde_json::Value = serde_json::from_slice(&b).context("history.json inválido")?;
+    let mut out = String::new();
+    for e in v.get("entries").and_then(|e| e.as_array()).into_iter().flatten() {
+        if let Some(t) = e.get("text").and_then(|t| t.as_str()) {
+            out.push_str(t.trim_end());
+            out.push_str("\n\n");
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "o histórico do overlay está vazio");
+    Ok(out)
+}
+
 fn fmt_div(d: f64) -> String {
     if d >= 1.0 { format!("{d:.2} div") } else { format!("{d:.3} div") }
 }
@@ -78,6 +95,7 @@ pub fn run(a: Args, json: bool) -> Result<()> {
         Sub::Sell { file, plan, min_sell_ex, max_trade } => {
             let text = match &file {
                 Some(f) => std::fs::read_to_string(f).with_context(|| format!("lendo {}", f.display()))?,
+                None if std::io::stdin().is_terminal() => history_texts()?,
                 None => {
                     let mut s = String::new();
                     std::io::stdin().read_to_string(&mut s)?;

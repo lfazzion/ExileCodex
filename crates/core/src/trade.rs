@@ -14,15 +14,19 @@ use crate::names::NameMap;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USER_AGENT: &str = "ExileCodex/0.1 (contact: none)";
 const API: &str = "https://www.pathofexile.com/api/trade2";
 const STATS_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
-/// Intervalo mínimo entre requisições do mesmo processo.
-const MIN_GAP: Duration = Duration::from_millis(1200);
+/// Intervalo mínimo entre requisições do mesmo tipo no mesmo processo (o limite real vem do estado `X-Rate-Limit-*`).
+const MIN_GAP: Duration = Duration::from_millis(250);
+/// Validade de um resultado de trade em cache.
+const RESULT_TTL_SECS: u64 = 30 * 60;
+/// Máximo de resultados guardados (LRU).
+const RESULT_MAX: usize = 500;
 /// Espera máxima aceitável por janela de limite; acima disso, desiste com erro.
 const MAX_WAIT_SECS: u64 = 90;
 
@@ -500,11 +504,13 @@ pub struct TradeOpts {
     pub min_ratio: f64,
     /// Afrouxa a busca (sem base; depois mínimos menores) se houver poucos anúncios.
     pub relax: bool,
+    /// Ignora o cache de resultados (exato e parecido) e consulta a rede; o resultado novo é gravado.
+    pub fresh: bool,
 }
 
 impl Default for TradeOpts {
     fn default() -> Self {
-        TradeOpts { rates: None, status: "online".into(), fetch_n: 10, median_n: 5, min_ratio: 0.9, relax: true }
+        TradeOpts { rates: None, status: "online".into(), fetch_n: 10, median_n: 5, min_ratio: 0.9, relax: true, fresh: false }
     }
 }
 
@@ -810,12 +816,59 @@ pub fn wait_needed(limits: &[Rule], state: &[Rule]) -> Result<u64, u64> {
     if wait > MAX_WAIT_SECS { Err(wait) } else { Ok(wait) }
 }
 
+/// Callback chamado a cada segundo enquanto o cliente espera o limite (segundos restantes).
+/// Devolve `false` para cancelar a espera (a consulta falha com "consulta cancelada").
+pub type WaitHook = Box<dyn FnMut(u64) -> bool>;
+
 struct Http {
     agent: ureq::Agent,
-    last: Option<Instant>,
+    last: HashMap<&'static str, Instant>,
     /// por categoria de endpoint: instante a partir do qual pode requisitar
     next_ok: HashMap<&'static str, Instant>,
     cookie: Option<String>,
+    hook: Option<WaitHook>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Estado do limite compartilhado entre processos (overlay, CLI, conselheiro).
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct RlEntry {
+    /// Última linha `X-Rate-Limit-*-State` vista (informativo).
+    state: String,
+    /// Quando foi vista (ms desde a época).
+    ts_ms: u64,
+    /// Só pode requisitar a partir daqui (ms desde a época).
+    until_ms: u64,
+}
+
+fn rl_path() -> PathBuf {
+    cache_dir().join("trade_ratelimit.json")
+}
+
+fn rl_load() -> HashMap<String, RlEntry> {
+    std::fs::read(rl_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Escrita atômica (arquivo temporário + rename).
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn rl_store(kind: &str, state: &str, until_ms: u64) {
+    let mut m = rl_load();
+    m.insert(kind.to_string(), RlEntry { state: state.to_string(), ts_ms: now_ms(), until_ms });
+    if let Ok(b) = serde_json::to_vec(&m) {
+        let _ = write_atomic(&rl_path(), &b);
+    }
 }
 
 impl Http {
@@ -826,7 +879,31 @@ impl Http {
             .http_status_as_error(false)
             .build()
             .into();
-        Ok(Http { agent, last: None, next_ok: HashMap::new(), cookie: poesessid().map(|s| format!("POESESSID={s}")) })
+        Ok(Http { agent, last: HashMap::new(), next_ok: HashMap::new(), cookie: poesessid().map(|s| format!("POESESSID={s}")), hook: None })
+    }
+
+    /// Dorme até `until`, avisando o hook (se houver) a cada segundo quando a espera é perceptível.
+    fn wait_until(&mut self, until: Instant, announce: bool) -> Result<()> {
+        let mut last_shown = u64::MAX;
+        loop {
+            let now = Instant::now();
+            if until <= now {
+                return Ok(());
+            }
+            let rem = until - now;
+            if announce && rem > Duration::from_millis(400) {
+                let secs = rem.as_millis().div_ceil(1000) as u64;
+                if secs != last_shown {
+                    last_shown = secs;
+                    if let Some(h) = self.hook.as_mut() {
+                        if !h(secs) {
+                            bail!("consulta cancelada");
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(rem.min(Duration::from_millis(100)));
+        }
     }
 
     /// Retorna (status, corpo, `Retry-After`). `kind` agrupa o limite ("search", "fetch", "static").
@@ -834,13 +911,24 @@ impl Http {
         for attempt in 0..2 {
             let now = Instant::now();
             let mut until = self.next_ok.get(kind).copied().unwrap_or(now);
-            if let Some(l) = self.last {
-                until = until.max(l + MIN_GAP);
+            if let Some(l) = self.last.get(kind) {
+                until = until.max(*l + MIN_GAP);
             }
-            if until > now {
-                std::thread::sleep(until - now);
+            if kind != "static" {
+                // Estado persistido por outro processo (ou por uma execução anterior).
+                if let Some(e) = rl_load().get(kind) {
+                    let nm = now_ms();
+                    if e.until_ms > nm {
+                        until = until.max(now + Duration::from_millis(e.until_ms - nm));
+                    }
+                }
             }
-            self.last = Some(Instant::now());
+            if self.hook.is_none() && until > now + Duration::from_secs(MAX_WAIT_SECS) {
+                let w = (until - now).as_secs();
+                bail!("limite de requisições do trade: aguarde ~{w} s e tente de novo");
+            }
+            self.wait_until(until, kind != "static")?;
+            self.last.insert(kind, Instant::now());
             let resp = match (method, body) {
                 ("POST", Some(b)) => {
                     let mut r = self.agent.post(url).header("Content-Type", "application/json");
@@ -864,6 +952,7 @@ impl Http {
             // Limites e estado por regra (Ip, Account, ...).
             if let (Some(rules), true) = (hdr("x-rate-limit-rules"), kind != "static") {
                 let (mut limits, mut state) = (Vec::new(), Vec::new());
+                let mut raw_state = Vec::new();
                 for r in rules.split(',') {
                     let r = r.trim().to_lowercase();
                     if let Some(l) = hdr(&format!("x-rate-limit-{r}")) {
@@ -871,18 +960,25 @@ impl Http {
                     }
                     if let Some(s) = hdr(&format!("x-rate-limit-{r}-state")) {
                         state.extend(parse_rules(&s));
+                        raw_state.push(s);
                     }
                 }
+                let raw = raw_state.join(";");
                 match wait_needed(&limits, &state) {
                     Ok(w) => {
                         self.next_ok.insert(kind, Instant::now() + Duration::from_secs(w));
+                        rl_store(kind, &raw, now_ms() + w * 1000);
                     }
-                    Err(w) => bail!("limite de requisições do trade: aguarde ~{w} s e tente de novo"),
+                    Err(w) => {
+                        rl_store(kind, &raw, now_ms() + w * 1000);
+                        bail!("limite de requisições do trade: aguarde ~{w} s e tente de novo")
+                    }
                 }
             }
             let text = resp.body_mut().with_config().limit(32 * 1024 * 1024).read_to_string()?;
             if status == 429 {
                 let w = retry_after.unwrap_or(10);
+                rl_store(kind, "429", now_ms() + (w + 1) * 1000);
                 if w > MAX_WAIT_SECS || attempt == 1 {
                     bail!("limite de requisições do trade (429): aguarde {w} s");
                 }
@@ -932,7 +1028,7 @@ fn poesessid() -> Option<String> {
 // Estimativa
 // ---------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Listing {
     pub amount: f64,
     pub currency: String,
@@ -942,7 +1038,7 @@ pub struct Listing {
     pub seller_online: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradeEstimate {
     pub league: String,
     /// Anúncios que casam com a busca (total do servidor).
@@ -962,6 +1058,12 @@ pub struct TradeEstimate {
     pub url: String,
     pub query: Value,
     pub warnings: Vec<String>,
+    /// `Some(segundos)` quando veio do cache de resultados (idade do resultado).
+    #[serde(default)]
+    pub cached_age_secs: Option<u64>,
+    /// Veio do cache de itens parecidos (mesma base, mesmos mods em faixas de ~10%), não deste item exato.
+    #[serde(default)]
+    pub similar: bool,
 }
 
 #[derive(Deserialize)]
@@ -1006,9 +1108,163 @@ fn median(v: &mut [f64]) -> Option<f64> {
     Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 })
 }
 
+/// Cache de resultados do trade: LRU em memória + arquivo em disco (compartilhado entre processos).
+#[derive(Serialize, Deserialize, Clone)]
+struct CacheEntry {
+    key: String,
+    ts: u64,
+    est: TradeEstimate,
+}
+
+struct ResultCache {
+    /// Mais antigo na frente; o mais recentemente usado vai para o fim.
+    entries: VecDeque<CacheEntry>,
+    path: PathBuf,
+    /// mtime do arquivo na última leitura (para recarregar só se outro processo gravou).
+    seen_mtime: Option<SystemTime>,
+}
+
+fn results_path() -> PathBuf {
+    cache_dir().join("trade_results.json")
+}
+
+fn hash64(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Chave do resultado: hash da consulta planejada + liga + parâmetros que mudam o desfecho.
+fn result_key(query: &Value, league: &str, opts: &TradeOpts) -> String {
+    hash64(&format!("{league}\0{}\0{}:{}:{}", query, opts.fetch_n, opts.median_n, opts.relax))
+}
+
+/// Faixa multiplicativa de ~10%: valores na mesma faixa geram o mesmo número.
+fn bucket(v: f64) -> String {
+    if v == 0.0 || !v.is_finite() {
+        return "0".into();
+    }
+    let b = (v.abs().ln() / 1.1f64.ln()).floor() as i64;
+    if v < 0.0 { format!("-{b}") } else { b.to_string() }
+}
+
+/// Chave de "item parecido": base em inglês + categoria/classe + ids dos stats casados (ordenados)
+/// com os limites do filtro arredondados para baixo em faixas de ~10%. Dois itens com a mesma chave
+/// reaproveitam o resultado em cache. `None` se não há mod casado (a chave exata já cobre esse caso).
+pub fn similar_key(plan: &Plan, item: &Item, league: &str, opts: &TradeOpts) -> Option<String> {
+    if plan.matched.is_empty() || !matches!(item.rarity, Rarity::Magic | Rarity::Rare) {
+        return None;
+    }
+    let mut stats: Vec<String> = plan
+        .matched
+        .iter()
+        .map(|m| format!("{}={}/{}", m.id, m.min.map(bucket).unwrap_or_default(), m.max.map(bucket).unwrap_or_default()))
+        .collect();
+    stats.sort();
+    let base = plan.type_en.as_deref().unwrap_or("");
+    let class = plan.category.clone().unwrap_or_else(|| item.item_class.to_lowercase());
+    Some(hash64(&format!(
+        "sim\0{league}\0{base}\0{class}\0{:?}\0{}\0{}\0{}:{}:{}",
+        item.rarity,
+        item.flags.corrupted,
+        stats.join(";"),
+        opts.fetch_n,
+        opts.median_n,
+        opts.relax
+    )))
+}
+
+impl ResultCache {
+    fn load(path: PathBuf) -> ResultCache {
+        let mut c = ResultCache { entries: VecDeque::new(), path, seen_mtime: None };
+        c.reload();
+        c
+    }
+
+    fn mtime(&self) -> Option<SystemTime> {
+        std::fs::metadata(&self.path).and_then(|m| m.modified()).ok()
+    }
+
+    /// Mescla o que está no disco (outro processo pode ter gravado).
+    fn reload(&mut self) {
+        let mt = self.mtime();
+        self.seen_mtime = mt;
+        let Ok(bytes) = std::fs::read(&self.path) else { return };
+        let Ok(disk) = serde_json::from_slice::<Vec<CacheEntry>>(&bytes) else { return };
+        let now = now_secs();
+        for e in disk {
+            if now.saturating_sub(e.ts) > RESULT_TTL_SECS {
+                continue;
+            }
+            match self.entries.iter().position(|x| x.key == e.key) {
+                Some(i) => {
+                    if self.entries[i].ts < e.ts {
+                        self.entries[i] = e;
+                    }
+                }
+                None => self.entries.push_back(e),
+            }
+        }
+        while self.entries.len() > RESULT_MAX {
+            self.entries.pop_front();
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<TradeEstimate> {
+        let now = now_secs();
+        let mut pos = self.entries.iter().position(|e| e.key == key);
+        if pos.is_none() && self.mtime() != self.seen_mtime {
+            self.reload();
+            pos = self.entries.iter().position(|e| e.key == key);
+        }
+        let i = pos?;
+        let e = self.entries.remove(i)?;
+        if now.saturating_sub(e.ts) > RESULT_TTL_SECS {
+            return None;
+        }
+        let mut est = e.est.clone();
+        est.cached_age_secs = Some(now.saturating_sub(e.ts));
+        self.entries.push_back(e);
+        Some(est)
+    }
+
+    fn put(&mut self, keys: &[String], est: &TradeEstimate) {
+        let mut est = est.clone();
+        est.cached_age_secs = None;
+        est.similar = false;
+        for key in keys {
+            self.entries.retain(|e| &e.key != key);
+            self.entries.push_back(CacheEntry { key: key.clone(), ts: now_secs(), est: est.clone() });
+        }
+        while self.entries.len() > RESULT_MAX {
+            self.entries.pop_front();
+        }
+        // Junta com o que outro processo gravou antes de sobrescrever.
+        if self.mtime() != self.seen_mtime {
+            self.reload();
+        }
+        if let Ok(b) = serde_json::to_vec(&self.entries) {
+            if write_atomic(&self.path, &b).is_ok() {
+                self.seen_mtime = self.mtime();
+            }
+        }
+    }
+}
+
 /// Cliente reutilizável (o overlay mantém um vivo: stats em memória e estado do limite).
+/// Recebe o JSON bruto de cada anúncio baixado (`result[i]` do /fetch: item + listing), para
+/// alimentar modelos locais de preço. Roda na thread da consulta: seja rápido.
+pub trait ListingSink: Send {
+    fn record(&self, league: &str, item_class: Option<&str>, raw_listing_json: &Value);
+}
+
 pub struct TradeClient {
     http: Http,
+    cache: ResultCache,
+    sink: Option<Box<dyn ListingSink>>,
     pub stats: StatDb,
 }
 
@@ -1018,11 +1274,22 @@ impl TradeClient {
             Lang::PtBr => "pt",
             Lang::En => "en",
         };
-        Ok(TradeClient { http: Http::new()?, stats: StatDb::load_or_fetch(code)? })
+        Ok(TradeClient { http: Http::new()?, cache: ResultCache::load(results_path()), sink: None, stats: StatDb::load_or_fetch(code)? })
     }
 
     pub fn with_stats(stats: StatDb) -> Result<TradeClient> {
-        Ok(TradeClient { http: Http::new()?, stats })
+        Ok(TradeClient { http: Http::new()?, cache: ResultCache::load(results_path()), sink: None, stats })
+    }
+
+    /// Define (ou remove) o destino dos anúncios baixados; `record` é chamado a cada /fetch, uma vez por anúncio.
+    pub fn set_listing_sink(&mut self, sink: Box<dyn ListingSink>) {
+        self.sink = Some(sink);
+    }
+
+    /// Define (ou remove) o aviso de espera do limite de requisições. O hook recebe os segundos
+    /// restantes uma vez por segundo e devolve `false` para cancelar a consulta.
+    pub fn set_wait_hook(&mut self, hook: Option<WaitHook>) {
+        self.http.hook = hook;
     }
 
     fn search(&mut self, league: &str, query: &Value) -> Result<SearchResp> {
@@ -1038,7 +1305,7 @@ impl TradeClient {
         serde_json::from_str(&body).context("resposta de busca inválida")
     }
 
-    fn fetch(&mut self, ids: &[String], query_id: &str) -> Result<Vec<FetchItem>> {
+    fn fetch(&mut self, ids: &[String], query_id: &str, league: &str, class: Option<&str>) -> Result<Vec<FetchItem>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1047,17 +1314,48 @@ impl TradeClient {
         if st != 200 {
             bail!("fetch no trade: HTTP {st}: {}", body.chars().take(200).collect::<String>());
         }
+        if let Some(sink) = &self.sink {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                if let Some(arr) = v.get("result").and_then(Value::as_array) {
+                    for raw in arr.iter().filter(|r| !r.is_null()) {
+                        sink.record(league, class, raw);
+                    }
+                }
+            }
+        }
         let r: FetchResp = serde_json::from_str(&body).context("resposta de fetch inválida")?;
         Ok(r.result.into_iter().flatten().collect())
     }
 
-    /// Precifica o item. Faz 1 busca + 1 fetch (até 3 buscas se `relax` e houver poucos anúncios).
+    /// Precifica o item. Resultado em cache (30 min) volta sem rede; senão faz 1 busca + 1 fetch
+    /// (até 3 buscas se `relax` e houver poucos anúncios).
     pub fn price(&mut self, item: &Item, names: Option<&NameMap>, league: &str, opts: &TradeOpts) -> Result<TradeEstimate> {
+        let p0 = plan(item, names, &self.stats, opts, 0)?;
+        let key = result_key(&p0.query, league, opts);
+        if !opts.fresh {
+            if let Some(hit) = self.cache.get(&key) {
+                return Ok(hit);
+            }
+        }
+        let sim = similar_key(&p0, item, league, opts);
+        if let (false, Some(sk)) = (opts.fresh, &sim) {
+            if let Some(mut hit) = self.cache.get(sk) {
+                hit.similar = true;
+                return Ok(hit);
+            }
+        }
+        let est = self.price_net(item, names, league, opts, p0)?;
+        let mut keys = vec![key];
+        keys.extend(sim);
+        self.cache.put(&keys, &est);
+        Ok(est)
+    }
+
+    fn price_net(&mut self, item: &Item, names: Option<&NameMap>, league: &str, opts: &TradeOpts, p0: Plan) -> Result<TradeEstimate> {
         let mut level = 0u8;
         let (mut pl, mut sr) = {
-            let p = plan(item, names, &self.stats, opts, 0)?;
-            let s = self.search(league, &p.query)?;
-            (p, s)
+            let s = self.search(league, &p0.query)?;
+            (p0, s)
         };
         // Sem mods casados ou sem categoria, afrouxar não muda nada.
         let base_only = item.rarity == Rarity::Normal;
@@ -1080,7 +1378,7 @@ impl TradeClient {
         }
         let n = opts.fetch_n.clamp(1, 10);
         let ids: Vec<String> = sr.result.iter().take(n).cloned().collect();
-        let fetched = self.fetch(&ids, &sr.id)?;
+        let fetched = self.fetch(&ids, &sr.id, league, pl.category.as_deref())?;
         let rates = opts.rates.clone().unwrap_or_default();
         let listings: Vec<Listing> = fetched
             .into_iter()
@@ -1119,6 +1417,8 @@ impl TradeClient {
             query: pl.query,
             listings,
             warnings,
+            cached_age_secs: None,
+            similar: false,
         })
     }
 }
@@ -1165,5 +1465,80 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(base64url(b"abc"), "YWJj");
         assert_eq!(base64url(b"ab"), "YWI");
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn plan_with(base: &str, mods: &[(&str, f64)]) -> Plan {
+        Plan {
+            query: Value::Null,
+            matched: mods.iter().map(|(id, v)| MatchedMod { text: String::new(), id: id.to_string(), min: Some(*v), max: None }).collect(),
+            unmatched: vec![],
+            ignored: 0,
+            type_en: Some(base.into()),
+            category: Some("weapon.dagger".into()),
+            warnings: vec![],
+        }
+    }
+
+    #[test]
+    fn similar_key_buckets() {
+        let it = crate::item::parse(include_str!("../tests/fixtures/items/rare_advanced.txt")).unwrap();
+        let o = TradeOpts::default();
+        let k = |p: &Plan| similar_key(p, &it, "L", &o);
+        let a = k(&plan_with("Glass Shank", &[("explicit.stat_1", 47.0), ("explicit.stat_2", 30.0)]));
+        // Valores ~3% maiores e mods em outra ordem: mesma chave.
+        let b = k(&plan_with("Glass Shank", &[("explicit.stat_2", 30.5), ("explicit.stat_1", 48.0)]));
+        assert!(a.is_some());
+        assert_eq!(a, b);
+        // Valor bem diferente, base diferente ou mod diferente: chaves diferentes.
+        assert_ne!(a, k(&plan_with("Glass Shank", &[("explicit.stat_1", 70.0), ("explicit.stat_2", 30.0)])));
+        assert_ne!(a, k(&plan_with("Stone Knife", &[("explicit.stat_1", 47.0), ("explicit.stat_2", 30.0)])));
+        assert_ne!(a, k(&plan_with("Glass Shank", &[("explicit.stat_1", 47.0), ("explicit.stat_3", 30.0)])));
+        // Sem mods casados não há chave de parecido.
+        assert_eq!(k(&plan_with("Glass Shank", &[])), None);
+    }
+
+    #[test]
+    fn similar_entries_share_result() {
+        let dir = std::env::temp_dir().join(format!("exc_sim_test_{}", std::process::id()));
+        let mut c = ResultCache::load(dir.join("r.json"));
+        c.put(&["exact".to_string(), "sim".to_string()], &est());
+        assert!(c.get("exact").is_some());
+        assert!(c.get("sim").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn est() -> TradeEstimate {
+        TradeEstimate {
+            league: "L".into(), total: 1, listings: vec![], min_amount: None, min_currency: None, min_divine: None,
+            median_divine: None, median_n: 0, matched: 0, unmatched: vec![], ignored: 0, relaxed: 0, url: String::new(),
+            query: Value::Null, warnings: vec![], cached_age_secs: None, similar: false,
+        }
+    }
+
+    #[test]
+    fn lru_ttl_and_persist() {
+        let dir = std::env::temp_dir().join(format!("exc_cache_test_{}", std::process::id()));
+        let path = dir.join("r.json");
+        let mut c = ResultCache::load(path.clone());
+        for i in 0..(RESULT_MAX + 5) {
+            c.entries.push_back(CacheEntry { key: format!("k{i}"), ts: now_secs(), est: est() });
+        }
+        c.put(&["new".to_string()], &est());
+        assert_eq!(c.entries.len(), RESULT_MAX);
+        assert!(c.get("k0").is_none());
+        let hit = c.get("new").unwrap();
+        assert_eq!(hit.cached_age_secs, Some(0));
+        // persistido: outro "processo" enxerga
+        let mut c2 = ResultCache::load(path);
+        assert!(c2.get("new").is_some());
+        // expirado
+        c2.entries.push_back(CacheEntry { key: "old".into(), ts: now_secs() - RESULT_TTL_SECS - 5, est: est() });
+        assert!(c2.get("old").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

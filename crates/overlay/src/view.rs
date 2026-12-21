@@ -18,6 +18,28 @@ pub enum Style {
     Warn,
 }
 
+impl Style {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Style::Title => 0,
+            Style::Sub => 1,
+            Style::Value => 2,
+            Style::Dim => 3,
+            Style::Warn => 4,
+        }
+    }
+
+    pub fn from_u8(n: u8) -> Style {
+        match n {
+            0 => Style::Title,
+            1 => Style::Sub,
+            2 => Style::Value,
+            4 => Style::Warn,
+            _ => Style::Dim,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub text: String,
