@@ -77,12 +77,15 @@ enum Cmd {
     Advise(cmd_advise::Args),
     /// Modelo local de preço: situação, limiares e coleta de dados
     Model(cmd_model::Args),
+    /// Minera sinergias nos dados do jogo (ex.: velocidade de ataque -> deslocamento)
+    Sinergias(cmd_synergy::Args),
 }
 
 mod cmd_advise;
 mod cmd_build;
 mod cmd_filter;
 mod cmd_model;
+mod cmd_synergy;
 mod cmd_trade;
 
 fn main() -> Result<()> {
@@ -98,6 +101,7 @@ fn main() -> Result<()> {
         Cmd::Trade(a) => cmd_trade::run(a, cli.json),
         Cmd::Advise(a) => cmd_advise::run(a, cli.json),
         Cmd::Model(a) => cmd_model::run(a, cli.json),
+        Cmd::Sinergias(a) => cmd_synergy::run(a, cli.json),
     }
 }
 

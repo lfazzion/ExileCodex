@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
+use exc_pob::optimize::{Objective, OptParams, Record, Work};
 use exc_pob::service::{Req, Service, WhatifReq};
 use exc_pob::{Pob, daemon, install};
 use serde::de::DeserializeOwned;
@@ -100,34 +101,56 @@ enum Sub {
         #[arg(long, default_value = "forca")]
         ordenar: String,
     },
-    /// Otimizador (protótipo): suportes e árvore para uma habilidade, com equipamento-modelo barato
+    /// Otimizador: suportes, árvore, trocas e atributos para uma habilidade, com equipamento-modelo barato
     Otimizar {
         /// Classe/Ascendência@nível, em inglês. Ex.: Witch/Infernalist@90
         classe: String,
         /// Habilidade principal (nome da gema em inglês). Ex.: Fireball
         skill: String,
-        /// Máximo de suportes
-        #[arg(long, default_value_t = 5)]
-        suportes: usize,
+        #[command(flatten)]
+        opts: OptArgs,
         /// Largura do feixe na árvore
         #[arg(long, default_value_t = 3)]
         feixe: usize,
         /// Distância máxima (nós) até um notável candidato
-        #[arg(long, default_value_t = 6)]
+        #[arg(long, default_value_t = 8)]
         dist: u32,
-        /// EHP mínimo (abaixo dele o objetivo é penalizado)
-        #[arg(long, default_value_t = 0.0)]
-        ehp_min: f64,
-        /// Menor golpe máximo mínimo
-        #[arg(long, default_value_t = 0.0)]
-        golpe_min: f64,
         /// Limite de avaliações na árvore
         #[arg(long, default_value_t = 20000)]
         max_aval: usize,
-        /// Sem o equipamento-modelo (build pelada)
-        #[arg(long)]
-        sem_equip: bool,
+        /// Rodadas de troca de notáveis depois da árvore
+        #[arg(long, default_value_t = 6)]
+        trocas: usize,
     },
+    /// Otimiza todas as habilidades em todas as ascendências, em processos paralelos, e ranqueia
+    OtimizarTudo {
+        #[command(flatten)]
+        opts: OptArgs,
+        /// Só estas classes ou ascendências (em inglês, separadas por vírgula)
+        #[arg(long, value_delimiter = ',')]
+        classes: Vec<String>,
+        /// Só estas habilidades (em inglês, separadas por vírgula)
+        #[arg(long, value_delimiter = ',')]
+        skills: Vec<String>,
+        /// Nível do personagem
+        #[arg(long, default_value_t = 90)]
+        nivel: u32,
+        /// Processos em paralelo (padrão: núcleos físicos - 2)
+        #[arg(long)]
+        workers: Option<usize>,
+        /// Linhas do ranking final
+        #[arg(long, default_value_t = 15)]
+        top: usize,
+        /// Quantos códigos do PoB imprimir (todos ficam no arquivo de resultados)
+        #[arg(long, default_value_t = 3)]
+        codigos: usize,
+        /// Arquivo de resultados (padrão: %LOCALAPPDATA%\ExileCodex\otimizar\resultados.jsonl); o que já está nele é pulado
+        #[arg(long)]
+        saida: Option<PathBuf>,
+    },
+    /// Trabalhador do otimizar-tudo: pedidos em JSON na entrada, respostas na saída
+    #[command(hide = true)]
+    OtimizarWorker,
     /// Lista os grupos de gemas da build e a habilidade principal
     Skills { build: String },
     /// Busca na árvore passiva
@@ -156,8 +179,45 @@ enum Sub {
     Lua { code: String, build: Option<String> },
 }
 
+/// Opções comuns ao `otimizar` e ao `otimizar-tudo`.
+#[derive(clap::Args)]
+struct OptArgs {
+    /// O que maximizar: dps (pinnacle), forca (DPS x resistência), clear (mapas/h estimados) ou ambos
+    #[arg(long, default_value = "dps")]
+    objetivo: String,
+    /// Máximo de suportes
+    #[arg(long, default_value_t = 5)]
+    suportes: usize,
+    /// EHP mínimo (abaixo dele o objetivo é penalizado)
+    #[arg(long, default_value_t = 0.0)]
+    ehp_min: f64,
+    /// Menor golpe máximo mínimo
+    #[arg(long, default_value_t = 0.0)]
+    golpe_min: f64,
+    /// Árvore gulosa e menos trocas (para varrer muitas combinações)
+    #[arg(long)]
+    rapido: bool,
+    /// Sem o equipamento-modelo (build pelada)
+    #[arg(long)]
+    sem_equip: bool,
+}
+
+impl OptArgs {
+    fn params(&self) -> Result<OptParams> {
+        Ok(OptParams {
+            objective: Objective::parse(&self.objetivo)?,
+            max_supports: self.suportes,
+            ehp_min: self.ehp_min,
+            min_hit: self.golpe_min,
+            gear: !self.sem_equip,
+            ..OptParams::default()
+        })
+    }
+}
+
 #[derive(Subcommand)]
 enum TreeSub {
+
     /// Procura nós por nome ou texto do efeito (todos os termos, sem diferenciar maiúsculas; em inglês)
     Search {
         text: String,
@@ -251,24 +311,29 @@ pub fn run(a: Args, json: bool) -> Result<()> {
         }
         Sub::Rank { build, search, nodes, limit, by, n } => rank(&eng, build, search, nodes, limit, by, n, json),
         Sub::Bench { sources, lista, perfil, ordenar } => bench(&eng, sources, lista, &perfil, &ordenar, json),
-        Sub::Otimizar { classe, skill, suportes, feixe, dist, ehp_min, golpe_min, max_aval, sem_equip } => {
+        Sub::Otimizar { classe, skill, opts, feixe, dist, max_aval, trocas } => {
             let (cls, lvl) = classe.split_once('@').unwrap_or((&classe, "90"));
             let (cls, asc) = cls.split_once('/').unwrap_or((cls, ""));
-            let p = exc_pob::optimize::OptParams {
-                class: cls.trim().to_string(),
-                ascend: asc.trim().to_string(),
-                level: lvl.trim().parse().context("nível inválido (Classe/Ascendência@nível)")?,
-                skill: skill.trim().to_string(),
-                max_supports: suportes,
-                beam: feixe,
-                max_dist: dist,
-                ehp_min,
-                min_hit: golpe_min,
-                max_evals: max_aval,
-                gear: !sem_equip,
-            };
+            let mut p = opts.params()?;
+            p.class = cls.trim().to_string();
+            p.ascend = asc.trim().to_string();
+            p.level = lvl.trim().parse().context("nível inválido (Classe/Ascendência@nível)")?;
+            p.skill = skill.trim().to_string();
+            (p.beam, p.max_dist, p.max_evals, p.swaps) = (feixe, dist, max_aval, trocas);
+            if opts.rapido {
+                p.rapido();
+            }
             otimizar(&p, json)
         }
+        Sub::OtimizarTudo { opts, classes, skills, nivel, workers, top, codigos, saida } => {
+            let mut p = opts.params()?;
+            p.level = nivel;
+            if opts.rapido {
+                p.rapido();
+            }
+            otimizar_tudo(Batch { params: p, classes, skills, workers, top, codes: codigos, out: saida }, json)
+        }
+        Sub::OtimizarWorker => worker(),
         Sub::Skills { build } => {
             let text = input(&build)?;
             let r: SkillsOut = eng.ask(&Req::Skills { build: text })?;
@@ -796,7 +861,7 @@ fn bench(eng: &Engine, sources: Vec<String>, lista: Option<PathBuf>, perfil: &st
 }
 
 /// `exc build otimizar`: roda o otimizador neste processo (é longo; o daemon atende pedidos curtos).
-fn otimizar(p: &exc_pob::optimize::OptParams, json: bool) -> Result<()> {
+fn otimizar(p: &OptParams, json: bool) -> Result<()> {
     let pob = open()?;
     let quiet = json;
     let r = exc_pob::optimize::optimize(&pob, p, &mut |line: &str| {
@@ -810,11 +875,13 @@ fn otimizar(p: &exc_pob::optimize::OptParams, json: bool) -> Result<()> {
     }
     let b = &r.bench;
     println!(
-        "{}/{} nv{} {} | {} avaliações (suportes {}, árvore {} em {} estados) | {:.1} ms/avaliação | {:.1}s{}",
+        "{}/{} nv{} {} | objetivo {} = {} | {} avaliações (suportes {}, árvore {} em {} estados) | {:.1} ms/avaliação | {:.1}s{}",
         p.class,
         p.ascend,
         p.level,
         p.skill,
+        p.objective.name(),
+        num(r.value),
         r.support_evals + r.tree_evals,
         r.support_evals,
         r.tree_evals,
@@ -827,22 +894,30 @@ fn otimizar(p: &exc_pob::optimize::OptParams, json: bool) -> Result<()> {
         let g: Vec<String> = r.gear.iter().map(|(s, b)| format!("{s}={b}")).collect();
         println!("equipamento-modelo (v1, mods T2-T3, res no máximo): {}", g.join(", "));
     }
-    let sup: Vec<String> = r.supports.iter().map(|s| format!("{} ({}->{})", s.name, num(s.dps_before), num(s.dps_after))).collect();
-    println!("suportes: {}", if sup.is_empty() { "nenhum ganhou DPS".to_string() } else { sup.join(", ") });
+    let sup: Vec<&str> = r.supports.iter().map(|s| s.name.as_str()).collect();
     println!(
-        "árvore: {} de {} pontos, ascendência {}/{}; {} pedaços",
-        r.points,
-        r.points_budget,
-        r.asc_points,
-        exc_pob::optimize::ASC_POINTS,
-        r.tree.len()
+        "suportes: {}{}",
+        if sup.is_empty() { "nenhum ganhou".to_string() } else { sup.join(", ") },
+        if r.resupported { " (revistos depois da árvore)" } else { "" }
     );
+    println!("árvore: {} de {} pontos, ascendência {}/{}; {} pedaços", r.points, r.points_budget, r.asc_points, exc_pob::optimize::ASC_POINTS, r.tree.len());
     let notable: Vec<String> = r.tree.iter().filter(|s| s.kind != "Normal").map(|s| format!("{}(+{})", s.name, s.cost)).collect();
     println!("notáveis/keystones: {}", notable.join(", "));
+    for s in &r.swaps {
+        println!("troca: -{} +{}", s.removed, s.added.join(", "));
+    }
+    let [a_str, a_dex, a_int] = r.attribute_nodes;
+    let [g_str, g_dex, g_int] = r.gear_attribute;
     println!(
-        "DPS: início {} -> suportes {} -> final {} | EHP {} | vida {} ES {}",
+        "atributos: nós For {a_str} / Des {a_dex} / Int {a_int}{}{}",
+        if g_str + g_dex + g_int > 0.0 { format!("; no equipamento +{} For +{} Des +{} Int", num(g_str), num(g_dex), num(g_int)) } else { String::new() },
+        if r.reqs_ok { "" } else { "; REQUISITOS NÃO ATENDIDOS" }
+    );
+    println!(
+        "DPS: início {} -> suportes {} -> árvore {} -> final {} | EHP {} | vida {} ES {}",
         num(r.start.dps),
         num(r.after_supports.dps),
+        num(r.after_tree.dps),
         num(r.end.dps),
         num(r.end.ehp),
         num(r.end.life),
@@ -851,7 +926,7 @@ fn otimizar(p: &exc_pob::optimize::OptParams, json: bool) -> Result<()> {
     if let Some(m) = b.primary() {
         let c = b.clear.as_ref();
         println!(
-            "bench: score {:.1} | DPS pinnacle {} | EHP {} golpe-mín {} | res {}/{}/{} | clear {}",
+            "bench: score {:.1} | DPS pinnacle {} | EHP {} golpe-mín {} | res {}/{}/{} | clear {}{}",
             b.score.value,
             num(m.dps),
             num(m.ehp),
@@ -859,12 +934,372 @@ fn otimizar(p: &exc_pob::optimize::OptParams, json: bool) -> Result<()> {
             num(m.res.fire),
             num(m.res.cold),
             num(m.res.lightning),
-            c.map(|c| format!("{:.1} mapas/h (estimativa)", c.value)).unwrap_or_else(|| "-".into())
+            c.map(|c| format!("{:.1} mapas/h (estimativa)", c.value)).unwrap_or_else(|| "-".into()),
+            if r.meets { "" } else { " | ABAIXO DO MÍNIMO PEDIDO" }
         );
     }
     if !b.warnings.is_empty() {
         println!("avisos: {}", b.warnings.join("; "));
     }
     println!("código PoB: {}", r.code);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lote: cada trabalhador é um processo `exc` com o próprio PoB (o PoB muda o diretório atual do
+// processo e guarda estado global, então não divide processo).
+
+/// Marca das linhas de resposta (o PoB pode imprimir outras coisas na saída).
+const REPLY: &str = "@@";
+
+/// Lado do processo filho: um pedido por linha, até a entrada fechar.
+fn worker() -> Result<()> {
+    use std::io::{BufRead, Write};
+    let pob = open()?;
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        let work: Work = serde_json::from_str(&line).context("pedido inválido")?;
+        let reply = exc_pob::optimize::handle_work(&pob, &work);
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "\n{REPLY}{reply}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+struct Worker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Worker {
+    fn spawn() -> Result<Worker> {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.args(["build", "otimizar-worker"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = cmd.spawn().context("iniciando trabalhador")?;
+        let stdin = child.stdin.take().context("sem entrada")?;
+        let stdout = std::io::BufReader::new(child.stdout.take().context("sem saída")?);
+        Ok(Worker { child, stdin, stdout })
+    }
+
+    fn ask(&mut self, work: &Work) -> Result<Value> {
+        use std::io::{BufRead, Write};
+        writeln!(self.stdin, "{}", serde_json::to_string(work)?)?;
+        self.stdin.flush()?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if self.stdout.read_line(&mut line)? == 0 {
+                bail!("o trabalhador encerrou");
+            }
+            if let Some(j) = line.strip_prefix(REPLY) {
+                return Ok(serde_json::from_str(j)?);
+            }
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Distribui `jobs` entre os trabalhadores (cada um pede o próximo quando termina); um que cair é
+/// reiniciado. `done` recebe (índice, resposta) na ordem em que ficam prontos.
+fn parallel(workers: &mut [Option<Worker>], jobs: &[Work], mut done: impl FnMut(usize, Result<Value>) -> Result<()>) -> Result<()> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for slot in workers.iter_mut() {
+            let (tx, next) = (tx.clone(), &next);
+            scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(job) = jobs.get(i) else { break };
+                    let reply = match slot.take().map_or_else(Worker::spawn, Ok) {
+                        Ok(mut w) => {
+                            let r = w.ask(job);
+                            if r.is_ok() {
+                                *slot = Some(w);
+                            }
+                            r
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if tx.send((i, reply)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (i, r) in rx {
+            done(i, r)?;
+        }
+        Ok(())
+    })
+}
+
+/// Núcleos físicos (os lógicos de um mesmo núcleo não ajudam o LuaJIT o bastante para pagar a memória).
+fn physical_cores() -> usize {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    #[cfg(windows)]
+    {
+        /// SYSTEM_LOGICAL_PROCESSOR_INFORMATION; `relationship` 0 = núcleo.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Info {
+            mask: usize,
+            relationship: i32,
+            data: [u64; 2],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalProcessorInformation(buffer: *mut Info, length: *mut u32) -> i32;
+        }
+        let size = std::mem::size_of::<Info>();
+        let mut len = 0u32;
+        // SAFETY: a primeira chamada só informa o tamanho; a segunda escreve no máximo `len` bytes no vetor.
+        unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut len) };
+        let mut buf = vec![Info { mask: 0, relationship: -1, data: [0; 2] }; len as usize / size];
+        if !buf.is_empty() && unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut len) } != 0 {
+            let n = buf.iter().filter(|i| i.relationship == 0).count();
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    logical
+}
+
+struct Batch {
+    params: OptParams,
+    classes: Vec<String>,
+    skills: Vec<String>,
+    workers: Option<usize>,
+    top: usize,
+    codes: usize,
+    out: Option<PathBuf>,
+}
+
+#[derive(serde::Deserialize)]
+struct Listing {
+    ascendancies: Vec<(String, String)>,
+    skills: Vec<String>,
+}
+
+fn duration(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    match s {
+        0..=119 => format!("{s}s"),
+        120..=7199 => format!("{}min{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}min", s / 3600, s % 3600 / 60),
+    }
+}
+
+fn read_records(file: &Path) -> Result<BTreeMap<String, Record>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("lendo {}", file.display())),
+    };
+    // Uma linha cortada (execução interrompida) é ignorada; a mais recente de cada chave vale.
+    Ok(text.lines().filter_map(|l| serde_json::from_str::<Record>(l).ok()).map(|r| (r.key.clone(), r)).collect())
+}
+
+/// `exc build otimizar-tudo`: todas as habilidades com dano x todas as ascendências, com retomada.
+fn otimizar_tudo(b: Batch, json: bool) -> Result<()> {
+    use std::io::Write;
+    let t0 = std::time::Instant::now();
+    let dir = install::installed_dir().context("PoB não instalado; rode `exc build setup`")?;
+    let tag = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let out = b.out.clone().unwrap_or_else(|| install::data_root().join("otimizar").join("resultados.jsonl"));
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let n_workers = b.workers.unwrap_or_else(|| physical_cores().saturating_sub(2)).max(1);
+    let mut workers: Vec<Option<Worker>> = (0..n_workers).map(|_| None).collect();
+
+    // Ascendências e habilidades vêm dos dados do PoB.
+    let mut first = Worker::spawn()?;
+    let v = first.ask(&Work::List)?;
+    if let Some(e) = v.get("error").and_then(Value::as_str) {
+        bail!("listando habilidades: {e}");
+    }
+    let list: Listing = serde_json::from_value(v)?;
+    workers[0] = Some(first);
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b);
+    for c in &b.classes {
+        if !list.ascendancies.iter().any(|(cl, a)| same(c, cl) || same(c, a)) {
+            let all: Vec<String> = list.ascendancies.iter().map(|(c, a)| format!("{c}/{a}")).collect();
+            bail!("classe ou ascendência desconhecida: {c} (existem {})", all.join(", "));
+        }
+    }
+    for s in &b.skills {
+        if !list.skills.iter().any(|n| same(s, n)) {
+            bail!("habilidade desconhecida: {s} (nome da gema em inglês)");
+        }
+    }
+    let ascends: Vec<&(String, String)> = list.ascendancies.iter().filter(|(cl, a)| b.classes.is_empty() || b.classes.iter().any(|c| same(c, cl) || same(c, a))).collect();
+    let wanted: Vec<&String> = list.skills.iter().filter(|n| b.skills.is_empty() || b.skills.iter().any(|s| same(s, n))).collect();
+
+    // Triagem: só habilidades que causam dano calculável com o equipamento-modelo.
+    if !json {
+        eprintln!("{} ascendências, {} gemas de habilidade; {n_workers} processos; triando o dano...", ascends.len(), wanted.len());
+    }
+    let probes: Vec<Work> = wanted.iter().map(|s| Work::Probe { skill: (*s).clone(), level: b.params.level }).collect();
+    let mut damaging = vec![false; wanted.len()];
+    parallel(&mut workers, &probes, |i, r| {
+        match r {
+            Ok(v) => damaging[i] = v["dps"].as_f64().unwrap_or(0.0) > 0.0,
+            Err(e) => eprintln!("triagem de {}: {e:#}", wanted[i]),
+        }
+        Ok(())
+    })?;
+    let skills: Vec<&String> = wanted.iter().zip(&damaging).filter(|(_, d)| **d).map(|(s, _)| *s).collect();
+    if skills.is_empty() {
+        bail!("nenhuma habilidade com dano calculável no filtro pedido");
+    }
+    let probe_secs = t0.elapsed().as_secs_f64();
+
+    let mut records = read_records(&out)?;
+    let mut keys = Vec::new();
+    let mut jobs = Vec::new();
+    let mut params = Vec::new();
+    for skill in &skills {
+        for (class, ascend) in ascends.iter().map(|a| (&a.0, &a.1)) {
+            let p = OptParams { class: class.clone(), ascend: ascend.clone(), skill: (*skill).clone(), ..b.params.clone() };
+            let key = p.key(&tag);
+            keys.push(key.clone());
+            // Erros são tentados de novo.
+            if records.get(&key).is_none_or(|r| r.status == "erro") {
+                jobs.push(Work::Opt { key: key.clone(), params: Box::new(p.clone()) });
+                params.push((key, p));
+            }
+        }
+    }
+    let resumed = keys.len() - jobs.len();
+    if !json {
+        eprintln!(
+            "{} habilidades com dano ({} sem) x {} ascendências = {} combinações; {resumed} já prontas em {}; triagem {}",
+            skills.len(),
+            wanted.len() - skills.len(),
+            ascends.len(),
+            keys.len(),
+            out.display(),
+            duration(probe_secs)
+        );
+    }
+
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&out).with_context(|| format!("abrindo {}", out.display()))?;
+    // Fecha uma linha que uma execução interrompida tenha deixado pela metade.
+    if std::fs::read(&out).is_ok_and(|b| !b.is_empty() && !b.ends_with(b"\n")) {
+        writeln!(file)?;
+    }
+    let run = std::time::Instant::now();
+    let mut last = std::time::Instant::now();
+    let (mut done, mut secs, mut evals) = (0usize, 0.0f64, 0usize);
+    parallel(&mut workers, &jobs, |i, r| {
+        let (key, p) = &params[i];
+        let rec = r
+            .and_then(|v| serde_json::from_value::<Record>(v).context("resposta inesperada"))
+            .unwrap_or_else(|e| Record::failed(key, p, format!("{e:#}")));
+        writeln!(file, "{}", serde_json::to_string(&rec)?)?;
+        file.flush()?;
+        done += 1;
+        secs += rec.secs;
+        evals += rec.evals;
+        if !json && (done <= 3 || done == jobs.len() || last.elapsed().as_secs() >= 20) {
+            last = std::time::Instant::now();
+            let eta = run.elapsed().as_secs_f64() / done as f64 * (jobs.len() - done) as f64;
+            eprintln!(
+                "[{done}/{}] {}/{} {}: {} {:.0}s | decorrido {} | falta ~{}",
+                jobs.len(),
+                rec.class,
+                rec.ascend,
+                rec.skill,
+                if rec.status == "erro" { rec.error.clone().unwrap_or_default() } else { format!("DPS {}", num(rec.dps)) },
+                rec.secs,
+                duration(run.elapsed().as_secs_f64()),
+                duration(eta)
+            );
+        }
+        records.insert(rec.key.clone(), rec);
+        Ok(())
+    })?;
+    drop(workers);
+    let run_secs = run.elapsed().as_secs_f64();
+
+    let found: Vec<Record> = keys.iter().filter_map(|k| records.get(k).cloned()).collect();
+    let ranked = exc_pob::optimize::rank_records(&found, b.params.objective);
+    let errors = found.iter().filter(|r| r.status == "erro").count();
+    let no_damage = found.iter().filter(|r| r.status == "sem_dano").count();
+    // Projeção para todas as ascendências e habilidades com dano, no mesmo modo.
+    let mean = {
+        let ok: Vec<f64> = found.iter().filter(|r| r.status != "erro").map(|r| r.secs).collect();
+        if ok.is_empty() { 0.0 } else { ok.iter().sum::<f64>() / ok.len() as f64 }
+    };
+    let total_skills = if b.skills.is_empty() { Some(skills.len()) } else { None };
+    let projection = total_skills.map(|s| {
+        let combos = s * list.ascendancies.len();
+        (combos, combos as f64 * mean / n_workers as f64)
+    });
+    let rate = if secs > 0.0 { evals as f64 / secs } else { 0.0 };
+
+    if json {
+        let top: Vec<Value> = ranked.iter().take(b.top).map(|(v, i)| json!({"value": v, "result": found[*i]})).collect();
+        println!(
+            "{}",
+            json!({"objective": b.params.objective.name(), "combinations": keys.len(), "resumed": resumed, "ran": done, "errors": errors, "no_damage": no_damage,
+                "workers": n_workers, "wall_secs": t0.elapsed().as_secs_f64(), "run_secs": run_secs, "evals_per_s_per_worker": rate, "mean_job_secs": mean,
+                "projection": projection.map(|(c, s)| json!({"combinations": c, "secs": s})), "file": out, "top": top})
+        );
+        return Ok(());
+    }
+    println!(
+        "{} combinações ({done} calculadas agora, {resumed} reaproveitadas, {errors} erro(s), {no_damage} sem dano) | {n_workers} processos | total {} (cálculo {}) | {:.0} avaliações/s por processo | {:.1}s por combinação",
+        keys.len(),
+        duration(t0.elapsed().as_secs_f64()),
+        duration(run_secs),
+        rate,
+        mean
+    );
+    if let Some((combos, s)) = projection {
+        println!("projeção para tudo ({} ascendências x {} habilidades = {combos}): {}", list.ascendancies.len(), skills.len(), duration(s));
+    }
+    println!("ranking por {} (equipamento-modelo; valores do bench):", b.params.objective.name());
+    println!(" #     nota  ascendência | habilidade | DPS | EHP | golpe-mín | mapas/h");
+    for (n, (v, i)) in ranked.iter().take(b.top).enumerate() {
+        let r = &found[*i];
+        let mark = match (r.meets, r.reqs_ok) {
+            (true, true) => "",
+            (false, _) => " | abaixo do mínimo",
+            (_, false) => " | falta atributo",
+        };
+        println!(
+            "{:>2} {:>8}  {}/{} | {} | {} | {} | {} | {:.1}{mark}",
+            n + 1,
+            num(*v),
+            r.class,
+            r.ascend,
+            r.skill,
+            num(r.dps),
+            num(r.ehp),
+            num(r.maxhit),
+            r.clear
+        );
+    }
+    for (n, (_, i)) in ranked.iter().take(b.codes.min(b.top)).enumerate() {
+        let r = &found[*i];
+        println!("código #{} ({} {}; suportes: {}): {}", n + 1, r.ascend, r.skill, r.supports.join(", "), r.code);
+    }
+    for r in found.iter().filter(|r| r.status == "erro").take(5) {
+        eprintln!("erro: {}/{} {}: {}", r.class, r.ascend, r.skill, r.error.as_deref().unwrap_or(""));
+    }
+    println!("resultados: {}", out.display());
     Ok(())
 }

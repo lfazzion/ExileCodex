@@ -14,6 +14,7 @@ end
 -- Build novo e vazio, nível `level`, classe/ascendência pelo nome em inglês ("Witch", "Infernalist").
 function exc.new(class, ascend, level)
 	if GlobalCache and GlobalCache.cachedData then wipeGlobalCache() end
+	exc.opt = {}
 	__mainObject__.main:SetMode("BUILD", false, "exc")
 	runCallback("OnFrame")
 	refresh_build()
@@ -583,6 +584,44 @@ local function main_active()
 	return g and g.displaySkillList and g.displaySkillList[g.mainActiveSkill or 1]
 end
 
+-- Estado do otimizador (zerado em exc.new): nós iniciais, calculadora, itens do equipamento-modelo, clear.
+exc.opt = {}
+
+-- Entradas que o índice de clear lê de cada saída (ver bench.rs).
+local CLEAR_OUT = { "AverageDamage", "Speed", "TotalDot", "IgniteDPS", "BleedDPS", "PoisonDPS", "CombinedDPS", "TotalDPS", "EffectiveMovementSpeedMod" }
+local CLEAR_GEO = { "AreaOfEffectRadius", "ProjectileCount", "PierceCount", "ChainMax", "ForkCountMax", "SplitCount" }
+
+-- Parte do clear que vem da build calculada (flags da habilidade, raio base, vida dos monstros).
+-- Depois dela, cada candidato só troca os números da saída. Só com o objetivo que usa clear.
+function exc.opt_clear_base()
+	local env = build.calcsTab.mainEnv
+	local out = build.calcsTab.mainOutput
+	local st = {}
+	clear_collect(env, out, st)
+	exc.opt.clear = { st = st, aoe = num_or_nil(out.AreaOfEffectMod) }
+end
+
+local function opt_clear(o)
+	local base = exc.opt.clear
+	if not base then return nil end
+	local st = {}
+	for k, v in pairs(base.st) do st[k] = v end
+	for _, k in ipairs(CLEAR_OUT) do st[k] = num_or_nil(o[k]) end
+	for _, k in ipairs(CLEAR_GEO) do
+		local v = num_or_nil(o[k])
+		if v then st["Clear_" .. k] = v end
+	end
+	-- Raio que o PoB não calcula (estimado no clear_collect): acompanha o modificador de área do candidato.
+	local aoe = num_or_nil(o.AreaOfEffectMod)
+	if not num_or_nil(o.AreaOfEffectRadius) and base.st.Clear_AreaOfEffectRadius and aoe and base.aoe and base.aoe > 0 then
+		st.Clear_AreaOfEffectRadius = base.st.Clear_AreaOfEffectRadius * math.sqrt(aoe / base.aoe)
+	end
+	if o.Minion then
+		for _, k in ipairs { "CombinedDPS", "TotalDPS", "TotalDot", "Speed", "AverageDamage" } do st["Minion_" .. k] = num_or_nil(o.Minion[k]) end
+	end
+	return st
+end
+
 -- Números que o otimizador lê de uma saída de cálculo.
 local function opt_stats(o)
 	local function g(k) return num_or_nil(o[k]) or 0 end
@@ -591,10 +630,17 @@ local function opt_stats(o)
 		local v = num_or_nil(o[k])
 		if v and v > 0 and (not mh or v < mh) then mh = v end
 	end
+	-- Sem FullDPS: a calculadora rápida só o calcula na base, o que falsearia o ganho dos candidatos.
 	local dps = math.max(g("CombinedDPS"), g("TotalDPS"))
 	if dps <= 0 and o.Minion then dps = math.max(num_or_nil(o.Minion.CombinedDPS) or 0, num_or_nil(o.Minion.TotalDPS) or 0) end
+	local mov = num_or_nil(o.EffectiveMovementSpeedMod)
 	return { dps = dps, ehp = g("TotalEHP"), life = g("Life"), es = g("EnergyShield"), maxhit = mh or 0,
-		FireResist = g("FireResist"), ColdResist = g("ColdResist"), LightningResist = g("LightningResist") }
+		move = mov and (mov - 1) * 100 or 0, clear = opt_clear(o) }
+end
+
+-- Números da build atual (cálculo completo), no mesmo formato das medições rápidas.
+function exc.opt_snapshot()
+	return opt_stats(build.calcsTab.mainOutput)
 end
 
 -- Base de item: maior nível exigido <= maxlvl, do tipo pedido; `tag` (ex. int_armour) e `sub` (ex. Warstaff)
@@ -623,8 +669,14 @@ local DMG_ELEMENTS = { "Fire", "Cold", "Lightning" }
 -- Equipamento-modelo "barato" (v1): bases do nível do personagem e mods T2–T3 realistas.
 -- Resistências elementais fecham 75% com a penalidade de -60% (135/140/140 no total).
 -- O dano vem da arma e de poucos mods compatíveis com as tags da habilidade principal.
+-- `extra` = { for, des, int }: atributo que os nós não cobriram, em mods de até 33 (um por peça).
 -- Devolve { slot = nome da base } do que foi equipado.
-function exc.budget_gear()
+function exc.budget_gear(extra)
+	for _, id in ipairs(exc.opt.gear_ids or {}) do
+		local old = build.itemsTab.items[id]
+		if old then build.itemsTab:DeleteItem(old, true) end
+	end
+	exc.opt.gear_ids = {}
 	local act = main_active()
 	if not act then error("sem habilidade principal") end
 	local types = act.skillTypes or {}
@@ -633,12 +685,27 @@ function exc.budget_gear()
 	local tag = CLASS_ARMOUR[build.spec.curClassName or ""]
 	local isAttack = types[SkillType.Attack] and true or false
 	local isSpell = types[SkillType.Spell] and not isAttack
+	local isMinion = (types[SkillType.CreatesMinion] or act.minion) and true or false
 	local element
 	for _, e in ipairs(DMG_ELEMENTS) do
 		if types[SkillType[e]] then element = element or e end
 	end
+	-- Atributo que falta, distribuído uma peça por vez.
+	local attr_mods = {}
+	local attr_slots = { "Amulet", "Ring 1", "Ring 2", "Belt", "Gloves", "Boots", "Helmet", "Body Armour" }
+	local si = 1
+	for i, name in ipairs { "Strength", "Dexterity", "Intelligence" } do
+		local left = math.ceil(extra and extra[i] or 0)
+		while left > 0 and si <= #attr_slots do
+			local v = math.min(left, 33)
+			attr_mods[attr_slots[si]] = "+" .. v .. " to " .. name
+			left = left - v
+			si = si + 1
+		end
+	end
 	local items = {}
 	local function add(slot, itype, mods, sub)
+		if attr_mods[slot] then mods[#mods + 1] = attr_mods[slot] end
 		local base = pick_base(itype, lvl, (itype ~= "Ring" and itype ~= "Amulet" and itype ~= "Belt") and tag or nil, sub)
 		if not base then return end
 		local text = "Rarity: RARE\nModelo " .. slot .. "\n" .. base .. "\nItem Level: 82\nQuality: 0\nImplicits: 0\n" .. table.concat(mods, "\n")
@@ -656,7 +723,10 @@ function exc.budget_gear()
 	add("Ring 2", "Ring", { "+55 to maximum Life", "+30% to Fire Resistance", "+30% to Cold Resistance" })
 	add("Belt", "Belt", { "+80 to maximum Life", "+30% to Lightning Resistance" })
 	add("Amulet", "Amulet", { "+55 to maximum Life", "+10% to all Elemental Resistances" })
-	if isSpell then
+	if isMinion then
+		add("Weapon 1", "Sceptre", { "+2 to Level of all Minion Skills", "Minions deal 60% increased Damage" })
+		add("Weapon 2", "Focus", { "+1 to Level of all Minion Skills" })
+	elseif isSpell then
 		local w = { "+2 to Level of all Spell Skills", "70% increased Spell Damage", "18% increased Cast Speed" }
 		if element then w[#w + 1] = "50% increased " .. element .. " Damage" end
 		add("Weapon 1", "Wand", w)
@@ -676,6 +746,7 @@ function exc.budget_gear()
 	local out = {}
 	for _, it in ipairs(items) do
 		exc.equip(it.slot, it.text)
+		exc.opt.gear_ids[#exc.opt.gear_ids + 1] = build.itemsTab.slots[it.slot].selItemId
 		out[it.slot] = it.base
 	end
 	return out
@@ -696,6 +767,14 @@ function exc.set_attribute_pref()
 	return idx
 end
 
+-- Suportes que limitam quando a habilidade pode ser usada (andar antes, acumular combo, ficar parado, bloquear...).
+-- O PoB calcula o DPS como se a condição estivesse sempre atendida, o que infla o resultado.
+local function has_usage_condition(ge)
+	local d = (ge.description or ""):lower()
+	return d:find("can only be used after", 1, true) or d:find("cannot be used until", 1, true)
+		or d:find("cannot be used unless", 1, true) or d:find("become unusable", 1, true)
+end
+
 -- Suportes compatíveis com a habilidade principal (regra do próprio PoB), sem linhagem nem legado,
 -- nível exigido <= personagem, e de família diferente das já no grupo. Ordenados pelo nome.
 function exc.opt_support_candidates()
@@ -712,7 +791,7 @@ function exc.opt_support_candidates()
 	local seen, res = {}, {}
 	for _, gd in pairs(build.data.gems) do
 		local ge = gd.grantedEffect
-		if ge and ge.support and not ge.isLineage and not ge.legacy and not ge.fromItem and not ge.fromTree and not seen[gd.name] and not have[gd.name]
+		if ge and ge.support and not ge.isLineage and not ge.legacy and not ge.fromItem and not ge.fromTree and not has_usage_condition(ge) and not seen[gd.name] and not have[gd.name]
 			and not (gd.gemFamily and fam[gd.gemFamily]) then
 			local req = ge.levels and ge.levels[1] and ge.levels[1].levelRequirement or 1
 			if req <= (build.characterLevel or 1) and calcLib.canGrantedEffectSupportActiveSkill(ge, act) then
@@ -778,8 +857,18 @@ function exc.opt_add_support(name)
 	recalc()
 end
 
--- Estado da árvore do otimizador: `exc.opt_base` = nós alocados no início (classe/ascendência).
-exc.opt = {}
+-- Tira todos os suportes do grupo principal (fica a gema ativa).
+function exc.opt_clear_supports()
+	local g = main_group()
+	while #g.gemList > 1 do table.remove(g.gemList) end
+	build.skillsTab:ProcessSocketGroup(g)
+	build.skillsTab:UpdateGlobalGemCountAssignments()
+	recalc()
+end
+
+-- ---- Árvore
+-- Alvo = id do nó + variante * 2^20 (nós com escolha de variante; 0 = sem variante).
+local VARIANT = 1048576
 
 function exc.opt_mark_base()
 	local t = {}
@@ -792,9 +881,11 @@ local function counts()
 	return used, asc
 end
 
--- Deixa a árvore = base + caminhos até `targets` (na ordem). Refaz a calculadora rápida.
--- Devolve { points, asc_points, stats } (stats com EHP completo).
-function exc.opt_set_tree(targets)
+-- Deixa a árvore = base + `targets`. `paths[i]` são os nós que o alvo i acrescentou quando foi medido:
+-- repostos em bloco (uma reconstrução, e a mesma árvore que foi medida, sem sortear caminho de novo).
+-- Alvo sem caminho conhecido, ou que perdeu a ligação, é alocado pelo caminho mais curto.
+-- Devolve { points, asc_points, stats, paths } (stats com EHP completo, paths = os nós de cada alvo).
+function exc.opt_set_tree(targets, paths)
 	local spec = build.spec
 	local base = exc.opt.base or {}
 	local extra = {}
@@ -803,38 +894,114 @@ function exc.opt_set_tree(targets)
 	end
 	table.sort(extra)
 	for _, id in ipairs(extra) do
-		local n = spec.nodes[id]
-		if n and n.alloc then spec:DeallocNode(n) end
-	end
-	for _, id in ipairs(targets) do
-		local n = spec.nodes[id]
-		if not n then error("nó " .. tostring(id) .. " não existe") end
-		if not n.alloc then
-			if not n.path then error("nó " .. id .. " inalcançável") end
-			spec:AllocNode(n)
+		local n = spec.allocNodes[id]
+		if n then
+			spec:DeallocSingleNode(n)
+			if n.isAttribute then
+				-- Volta ao nó sem atributo escolhido (senão a medição dos candidatos dependeria do histórico).
+				spec.hashOverrides[id] = nil
+				spec:ReplaceNode(n, spec.tree.nodes[id])
+			end
 		end
 	end
+	spec:BuildAllDependsAndPaths()
+	for _, path in ipairs(paths or {}) do
+		for _, id in ipairs(path) do
+			local n = spec.nodes[id]
+			if n and not n.alloc then
+				n.alloc = true
+				n.allocMode = 0
+				if n.isAttribute then
+					spec:SwitchAttributeNode(id, spec.attributeIndex or 1)
+				elseif n.isMultipleChoiceVariant and not spec.hashOverrides[id] then
+					spec:SwitchVariantNode(id, n.options[1].effectId)
+				end
+				spec.allocNodes[id] = n
+			end
+		end
+	end
+	spec:BuildAllDependsAndPaths()
+	local real, switched = {}, false
+	for i, t in ipairs(targets) do
+		local id, variant = t % VARIANT, math.floor(t / VARIANT)
+		local n = spec.nodes[id]
+		if not n then error("nó " .. tostring(id) .. " não existe") end
+		local p = {}
+		for _, pid in ipairs(paths and paths[i] or {}) do
+			if spec.allocNodes[pid] then p[#p + 1] = pid end
+		end
+		if not n.alloc then
+			if not n.path then error("nó " .. id .. " inalcançável") end
+			local before = {}
+			for k in pairs(spec.allocNodes) do before[k] = true end
+			spec:AllocNode(n)
+			for k in pairs(spec.allocNodes) do
+				if not before[k] then p[#p + 1] = k end
+			end
+		end
+		if variant > 0 then
+			spec:SwitchVariantNode(id, spec.tree.nodes[id].options[variant].effectId)
+			switched = true
+		end
+		table.sort(p)
+		real[i] = p
+	end
+	if switched then spec:BuildAllDependsAndPaths() end
+	-- Cálculo completo: habilidades concedidas por nós (grupos de gemas) só entram e saem nele; a calculadora
+	-- rápida usaria as da árvore anterior.
+	recalc()
 	if GlobalCache and GlobalCache.cachedData then wipeGlobalCache() end
 	local calcFunc, baseOut = build.calcsTab.calcs.getMiscCalculator(build)
 	exc.opt.calc = calcFunc
 	local used, asc = counts()
-	return { points = used, asc_points = asc, stats = opt_stats(baseOut) }
+	return { points = used, asc_points = asc, stats = opt_stats(baseOut), paths = real }
 end
 
--- Candidatos: notáveis e keystones alcançáveis a até `maxdist` nós, mais nós pequenos adjacentes (distância 1).
--- Ascendência: só a escolhida. Devolve { id, name, type, cost, asc } ordenados por id.
+-- Pontos gastos pelo caminho (a opção de um nó de múltipla escolha não custa ponto).
+local function path_cost(n)
+	local c = 0
+	for _, p in ipairs(n.path) do
+		if not p.isMultipleChoiceOption then c = c + 1 end
+	end
+	return c
+end
+
+-- Já há outra opção do mesmo nó de múltipla escolha alocada?
+local function sibling_taken(n)
+	for _, parent in ipairs(n.linked or {}) do
+		if parent.isMultipleChoice then
+			for _, o in ipairs(parent.linked or {}) do
+				if o ~= n and o.isMultipleChoiceOption and o.alloc then return true end
+			end
+		end
+	end
+	return false
+end
+
+-- Candidatos: notáveis, keystones e opções alcançáveis a até `maxdist` nós, mais nós pequenos vizinhos.
+-- Ascendência: só a escolhida. Nós com variantes viram um candidato por variante.
+-- Devolve { id (alvo), name, type, cost, asc } ordenados por id.
 function exc.opt_tree_candidates(maxdist)
 	local spec = build.spec
 	local asc = spec.curAscendClassName
 	local res = {}
 	for id, n in pairs(spec.nodes) do
-		if not n.alloc and n.path and n.modKey ~= "" and n.type ~= "ClassStart" and n.type ~= "AscendClassStart"
-			and n.type ~= "Socket" and n.type ~= "Mastery" and not n.isMultipleChoiceOption and not n.isOnlyWeaponSet
-			and (not n.ascendancyName or n.ascendancyName == asc) then
+		if not n.alloc and n.path and (n.modKey ~= "" or n.isMultipleChoiceVariant) and n.type ~= "ClassStart" and n.type ~= "AscendClassStart"
+			and n.type ~= "Socket" and n.type ~= "Mastery" and not n.isOnlyWeaponSet
+			and (not n.ascendancyName or n.ascendancyName == asc)
+			and not (n.isMultipleChoiceOption and sibling_taken(n)) then
 			local d = #n.path
-			local big = n.type == "Notable" or n.type == "Keystone"
+			local big = n.type == "Notable" or n.type == "Keystone" or n.isMultipleChoiceOption or n.isMultipleChoiceVariant
 			if (big and d <= maxdist) or d == 1 then
-				res[#res + 1] = { id = id, name = n.dn or n.name or "", type = n.type or "", cost = d, asc = n.ascendancyName and true or false }
+				local cost = path_cost(n)
+				local name, kind, isAsc = n.dn or n.name or "", n.type or "", n.ascendancyName and true or false
+				if n.isMultipleChoiceVariant then
+					for i, o in ipairs(n.options or {}) do
+						res[#res + 1] = { id = id + i * VARIANT, name = name .. " (" .. (o.dn or o.name or i) .. ")", type = kind, cost = cost, asc = isAsc }
+					end
+				else
+					res[#res + 1] = { id = id, name = name, type = kind, cost = cost, asc = isAsc }
+				end
 			end
 		end
 	end
@@ -843,24 +1010,94 @@ function exc.opt_tree_candidates(maxdist)
 end
 
 -- Mede cada candidato (o caminho inteiro até ele) com a calculadora rápida. `ehp` = calcula EHP (mais lento).
-function exc.opt_eval_nodes(ids, ehp)
+function exc.opt_eval_nodes(targets, ehp)
 	local spec = build.spec
 	local calcFunc = exc.opt.calc
 	if not calcFunc then error("opt_set_tree não foi chamado") end
 	local res = {}
-	for _, id in ipairs(ids) do
+	-- Sem EHP, reaproveita o ambiente e os requisitos (os nós não os mudam): ~30% mais rápido, mesmos números.
+	local fast = not ehp and { requirementsItems = true, requirementsGems = true, skipEHP = true } or nil
+	for _, t in ipairs(targets) do
+		local id, variant = t % VARIANT, math.floor(t / VARIANT)
 		local n = spec.nodes[id]
 		if n and not n.alloc and n.path then
 			local add = {}
 			for _, p in ipairs(n.path) do add[p] = true end
-			local ok, out = pcall(calcFunc, { addNodes = add }, false, nil, not ehp)
+			add[n] = true
+			if variant > 0 then
+				spec:SwitchVariantNode(id, spec.tree.nodes[id].options[variant].effectId)
+			end
+			local ok, out = pcall(calcFunc, { addNodes = add }, false, fast, not ehp)
 			if ok then
 				local s = opt_stats(out)
-				s.id = id
-				s.cost = #n.path
+				s.id = t
+				s.cost = path_cost(n)
+				s.path = {}
+				for _, p in ipairs(n.path) do s.path[#s.path + 1] = p.id end
 				res[#res + 1] = s
+			end
+			if variant > 0 then
+				spec.hashOverrides[id] = nil
+				spec:ReplaceNode(spec.nodes[id], spec.tree.nodes[id])
 			end
 		end
 	end
+	return res
+end
+
+-- ---- Atributos
+-- Nós de atributo alocados pelo otimizador, atributos da build e requisitos (gemas e itens).
+function exc.opt_attr_state()
+	local spec = build.spec
+	local base = exc.opt.base or {}
+	local ids = {}
+	for id, n in pairs(spec.allocNodes) do
+		if not base[id] and n.isAttribute then ids[#ids + 1] = id end
+	end
+	table.sort(ids)
+	local o = build.calcsTab.mainOutput
+	local function g(k) return num_or_nil(o[k]) or 0 end
+	return { nodes = ids, have = { g("Str"), g("Dex"), g("Int") }, req = { g("ReqStr"), g("ReqDex"), g("ReqInt") } }
+end
+
+-- Escolhe o atributo de cada nó (`choice[i]` 1 For, 2 Des, 3 Int para `ids[i]`) e recalcula.
+function exc.opt_set_attributes(ids, choice)
+	local spec = build.spec
+	for i, id in ipairs(ids) do spec:SwitchAttributeNode(id, choice[i]) end
+	spec:BuildAllDependsAndPaths()
+	recalc()
+	return exc.opt_attr_state()
+end
+
+-- ---- Listas para o lote
+-- Ascendências jogáveis (com notáveis na árvore): { classe, ascendência }.
+function exc.opt_ascendancies()
+	local tree = build.spec.tree
+	local has = {}
+	for _, n in pairs(tree.nodes) do
+		if n.ascendancyName and (n.type == "Notable" or n.isNotable) then has[n.ascendancyName] = true end
+	end
+	local res = {}
+	for _, c in pairs(tree.classes) do
+		for _, a in pairs(c.classes or {}) do
+			if a.name ~= "None" and has[a.name] then res[#res + 1] = { c.name, a.name } end
+		end
+	end
+	table.sort(res, function(a, b) return a[1] .. "/" .. a[2] < b[1] .. "/" .. b[2] end)
+	return res
+end
+
+-- Gemas de habilidade ativa (nome em inglês), sem suportes, legado nem concedidas por item/árvore.
+function exc.opt_skill_gems()
+	local seen, res = {}, {}
+	for _, gd in pairs(build.data.gems) do
+		local ge = gd.grantedEffect
+		if ge and not ge.support and not ge.legacy and not ge.fromItem and not ge.fromTree and not ge.hidden
+			and gd.gemType ~= "Support" and not seen[gd.name] then
+			seen[gd.name] = true
+			res[#res + 1] = gd.name
+		end
+	end
+	table.sort(res)
 	return res
 end

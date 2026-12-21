@@ -12,6 +12,7 @@ pub mod daemon;
 pub mod install;
 pub mod optimize;
 pub mod service;
+pub mod synergy;
 
 const BOOT: &str = include_str!("../lua/boot.lua");
 const HELPERS: &str = include_str!("../lua/exc.lua");
