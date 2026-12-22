@@ -60,6 +60,13 @@ fn objetivos_e_lote() {
     let cands = pob.opt_support_candidates().unwrap();
     assert!(!cands.iter().any(|c| c == "Hit and Run" || c == "Cadence"), "{cands:?}");
 
+    // Nível baixo: a gema fica no nível que o personagem pode usar, não no 20.
+    pob.new_build("Witch", "Infernalist", 32).unwrap();
+    pob.add_skill(&["Fireball".to_string()], None).unwrap();
+    let xml = pob.export_xml().unwrap();
+    let gem = xml.lines().find(|l| l.contains("nameSpec=\"Fireball\"")).unwrap();
+    assert!(gem.contains(" level=\"9\""), "{gem}");
+
     // Restrição impossível: o resultado sai marcado.
     let r = optimize(&pob, &OptParams { ehp_min: 1e12, ..p }, &mut |_| {}).unwrap();
     assert!(!r.meets);

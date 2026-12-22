@@ -38,6 +38,8 @@ function exc.new(class, ascend, level)
 		spec:AddUndoState()
 		build.characterLevelAutoMode = false
 		build.characterLevel = level or 1
+		-- Gemas sem nível informado: o maior que o personagem já pode usar (o padrão do PoB seria 20).
+		build.skillsTab.defaultGemLevel = "characterLevel"
 		build.configTab:BuildModList()
 	end
 	recalc()
@@ -251,6 +253,11 @@ function exc.add_skill(names, level)
 	st:ProcessSocketGroup(group)
 	for _, g in ipairs(group.gemList) do
 		if g.errMsg or not g.gemData then error("gema desconhecida: " .. tostring(g.nameSpec) .. " (use o nome em inglês)") end
+	end
+	if level == nil then
+		-- O PoB preenche o nível vazio com o máximo da gema, mesmo em personagem de nível baixo.
+		for _, g in ipairs(group.gemList) do g.level = st:ProcessGemLevel(g.gemData) end
+		st:ProcessSocketGroup(group)
 	end
 	table.insert(st.socketGroupList, group)
 	st:UpdateGlobalGemCountAssignments()
@@ -853,6 +860,8 @@ function exc.opt_add_support(name)
 		st:ProcessSocketGroup(g)
 		error("gema desconhecida: " .. name)
 	end
+	last.level = st:ProcessGemLevel(last.gemData)
+	st:ProcessSocketGroup(g)
 	st:UpdateGlobalGemCountAssignments()
 	recalc()
 end

@@ -52,7 +52,7 @@ pub const ASC_POINTS: u32 = 8;
 /// Notáveis piores tentados em cada rodada de troca.
 const SWAP_TRIES: usize = 3;
 /// Versão do algoritmo: muda a chave dos resultados guardados.
-const VERSION: &str = "v2";
+const VERSION: &str = "v3";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

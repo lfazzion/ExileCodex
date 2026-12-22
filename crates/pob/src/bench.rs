@@ -482,6 +482,13 @@ impl BenchBuild {
             if p.dps <= 0.0 {
                 warnings.push("DPS zero: a habilidade principal não causa dano calculável".into());
             }
+            if p.main_dps > 0.0 && p.full_dps > p.main_dps * 1.05 {
+                warnings.push(format!(
+                    "DPS soma efeitos secundários da habilidade ({:.0} de {:.0}), que o PoB supõe em ritmo máximo",
+                    p.full_dps - p.main_dps,
+                    p.full_dps
+                ));
+            }
             if !p.res.elemental_capped {
                 warnings.push(format!("resistência elemental abaixo do máximo ({}/{}/{})", p.res.fire, p.res.cold, p.res.lightning));
             }
